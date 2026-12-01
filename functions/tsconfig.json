@@ -1,1 +1,0 @@
-{"compilerOptions":{"esModuleInterop":true,"forceConsistentCasingInFileNames":true,"isolatedModules":true,"lib":["ES2022"],"module":"CommonJS","moduleResolution":"node","noImplicitAny":false,"outDir":"lib","skipLibCheck":true,"strict":true,"target":"ES2022"},"include":["src"]}
