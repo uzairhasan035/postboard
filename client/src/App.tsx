@@ -225,19 +225,162 @@ function pktDayKey(iso: string): string {
   }).format(new Date(iso));
 }
 
-function isoFromPktInput(v: string): string | null {
-  const m = v.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
-  if (!m) return null;
-  const [, y = "1970", mo = "01", d = "01", h = "00", mi = "00"] = m;
-  const utc =
-    Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi)) -
-    5 * 3600_000;
+/* ---------- Timezones (Buffer-style: IANA id, city name, live GMT offset) ---------- */
+
+const DEFAULT_TZ = "Asia/Karachi";
+
+/** Schedules saved before real timezone support stored the bare city name
+ * "Karachi"; that value (and anything unrecognised) means Asia/Karachi. */
+function normalizeTz(v: string | null | undefined): string {
+  if (!v) return DEFAULT_TZ;
+  const candidate = v === "Karachi" ? DEFAULT_TZ : v;
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: candidate });
+    return candidate;
+  } catch {
+    return DEFAULT_TZ;
+  }
+}
+
+function tzCityName(tz: string): string {
+  const seg = tz.split("/").pop() ?? tz;
+  return seg.replace(/_/g, " ");
+}
+
+/** Minutes east of UTC for a zone at an instant (DST-aware, via Intl). */
+function tzOffsetMinutes(tz: string, date: Date = new Date()): number {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    }).formatToParts(date);
+    const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? 0);
+    const asUtc = Date.UTC(get("year"), get("month") - 1, get("day"), get("hour"), get("minute"), get("second"));
+    return Math.round((asUtc - Math.floor(date.getTime() / 1000) * 1000) / 60000);
+  } catch {
+    return 0;
+  }
+}
+
+/** Buffer's offset format: "GMT+5:00", "GMT-8:00", "GMT+5:30", "GMT+5:45". */
+function gmtOffsetLabel(tz: string, date: Date = new Date()): string {
+  const mins = tzOffsetMinutes(tz, date);
+  const sign = mins < 0 ? "-" : "+";
+  const abs = Math.abs(mins);
+  return `GMT${sign}${Math.floor(abs / 60)}:${String(abs % 60).padStart(2, "0")}`;
+}
+
+/** "Karachi (GMT+5:00)" — the label Buffer shows for a zone. */
+function tzLabel(tz: string): string {
+  return `${tzCityName(tz)} (${gmtOffsetLabel(tz)})`;
+}
+
+interface TzOption {
+  id: string;
+  city: string;
+}
+
+const FALLBACK_TZ_IDS = [
+  "Pacific/Auckland", "Australia/Sydney", "Australia/Perth", "Asia/Tokyo",
+  "Asia/Shanghai", "Asia/Singapore", "Asia/Kolkata", "Asia/Kathmandu",
+  "Asia/Karachi", "Asia/Dubai", "Asia/Riyadh", "Africa/Cairo",
+  "Europe/Moscow", "Europe/Paris", "Europe/London", "UTC",
+  "America/Sao_Paulo", "America/New_York", "America/Chicago",
+  "America/Denver", "America/Los_Angeles", "Pacific/Honolulu",
+];
+
+/** Every zone the runtime knows, as Buffer-style city entries sorted by
+ * GMT offset then city — a few hundred entries, like Buffer's picker. */
+const TIMEZONE_OPTIONS: TzOption[] = (() => {
+  let ids: string[] = [];
+  try {
+    const supported = (
+      Intl as unknown as { supportedValuesOf?: (key: string) => string[] }
+    ).supportedValuesOf;
+    if (supported) ids = supported("timeZone");
+  } catch {
+    ids = [];
+  }
+  if (ids.length < 100) ids = FALLBACK_TZ_IDS;
+  const seen = new Set<string>();
+  const out: TzOption[] = [];
+  for (const id of ids) {
+    if (
+      id.startsWith("Etc/") ||
+      id.startsWith("SystemV/") ||
+      id === "GMT" ||
+      id === "GMT0" ||
+      id === "Factory"
+    ) {
+      continue;
+    }
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, city: tzCityName(id) });
+  }
+  out.sort(
+    (a, b) =>
+      tzOffsetMinutes(a.id) - tzOffsetMinutes(b.id) ||
+      a.city.localeCompare(b.city),
+  );
+  return out;
+})();
+
+function deviceTz(): string {
+  try {
+    return normalizeTz(Intl.DateTimeFormat().resolvedOptions().timeZone);
+  } catch {
+    return DEFAULT_TZ;
+  }
+}
+
+function tzDayKey(iso: string, tz: string): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date(iso));
+}
+
+function tzHour(iso: string, tz: string): number {
+  const v = new Intl.DateTimeFormat("en-GB", {
+    timeZone: tz,
+    hour: "2-digit",
+    hourCycle: "h23",
+  }).format(new Date(iso));
+  return Number(v) || 0;
+}
+
+/** The UTC ISO instant of a wall-clock day + time in a zone. */
+function zonedWallToISO(dayKey: string, hour: number, minute: number, tz: string): string {
+  const [y = 1970, mo = 1, d = 1] = dayKey.split("-").map(Number);
+  const guess = Date.UTC(y, mo - 1, d, hour, minute);
+  const off1 = tzOffsetMinutes(tz, new Date(guess));
+  let utc = guess - off1 * 60000;
+  const off2 = tzOffsetMinutes(tz, new Date(utc));
+  if (off2 !== off1) utc = guess - off2 * 60000;
   return new Date(utc).toISOString();
 }
 
-function pktInputFromISO(iso: string): string {
+/** A `datetime-local` value ("YYYY-MM-DDTHH:MM") read as wall-clock in `tz`. */
+function isoFromZonedInput(v: string, tz: string): string | null {
+  const m = v.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+  if (!m) return null;
+  const [, y = "1970", mo = "01", d = "01", h = "00", mi = "00"] = m;
+  return zonedWallToISO(`${y}-${mo}-${d}`, Number(h), Number(mi), tz);
+}
+
+/** An instant rendered as a `datetime-local` value in `tz`. */
+function zonedInputFromISO(iso: string, tz: string): string {
   const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Karachi",
+    timeZone: tz,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -303,15 +446,6 @@ function dayParts(key: string): {
     monthShort: new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", month: "short" }).format(d),
     year: d.getUTCFullYear(),
   };
-}
-
-function pktHour(iso: string): number {
-  const v = new Intl.DateTimeFormat("en-GB", {
-    timeZone: "Asia/Karachi",
-    hour: "2-digit",
-    hourCycle: "h23",
-  }).format(new Date(iso));
-  return Number(v) || 0;
 }
 
 function GridDots({ className }: { className?: string }) {
@@ -473,6 +607,130 @@ function MenuSelect({
               <span className="min-w-0 flex-1 truncate">{opt.label}</span>
             </button>
           ))}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+/** The one timezone picker used everywhere (Buffer-style): a "Search cities
+    or timezones" box, a Suggestions section holding the current zone (and
+    this device's zone), then All timezones — city names with live GMT
+    offsets, including half- and quarter-hour zones. */
+function TimezonePicker({
+  value,
+  onChange,
+  ariaLabel,
+  variant = "box",
+  align = "left",
+}: {
+  value: string;
+  onChange: (tz: string) => void;
+  ariaLabel: string;
+  variant?: "box" | "header";
+  align?: "left" | "right";
+}) {
+  const { open, setOpen, toggle, ref } = useDropdown<HTMLSpanElement>();
+  const [search, setSearch] = useState("");
+  const current = normalizeTz(value);
+  const q = search.trim().toLowerCase();
+  const matches = (opt: TzOption) =>
+    !q ||
+    opt.city.toLowerCase().includes(q) ||
+    opt.id.toLowerCase().replace(/_/g, " ").includes(q) ||
+    gmtOffsetLabel(opt.id).toLowerCase().includes(q);
+  const suggestionIds = [...new Set([current, deviceTz()])];
+  const suggestions = suggestionIds
+    .map(
+      (id) =>
+        TIMEZONE_OPTIONS.find((o) => o.id === id) ?? { id, city: tzCityName(id) },
+    )
+    .filter(matches);
+  const all = TIMEZONE_OPTIONS.filter(matches);
+  const row = (opt: TzOption) => (
+    <button
+      key={opt.id}
+      type="button"
+      role="option"
+      aria-selected={current === opt.id}
+      onClick={() => {
+        onChange(opt.id);
+        setOpen(false);
+        setSearch("");
+      }}
+      className={DD_ITEM}
+    >
+      <DDCheck active={current === opt.id} />
+      <span className="min-w-0 flex-1 truncate">
+        {opt.city} <span className="text-zinc-500">({gmtOffsetLabel(opt.id)})</span>
+      </span>
+    </button>
+  );
+  return (
+    <span ref={ref} className="relative inline-block">
+      <button
+        type="button"
+        onClick={toggle}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-label={ariaLabel}
+        className={variant === "box" ? DD_TRIGGER_BOX : DD_TRIGGER}
+      >
+        <span aria-hidden className="shrink-0">
+          🌐
+        </span>
+        <span className="min-w-0 flex-1 truncate text-left">
+          {variant === "box" ? tzLabel(current) : tzCityName(current)}
+        </span>
+        <span aria-hidden className="shrink-0 text-[10px] text-zinc-500">
+          ▾
+        </span>
+      </button>
+      {open ? (
+        <span
+          role="listbox"
+          aria-label={ariaLabel}
+          className={`absolute top-full z-40 mt-1 block w-[min(360px,92vw)] ${align === "right" ? "right-0" : "left-0"} ${DD_PANEL}`}
+        >
+          <span className="block p-2 pb-1">
+            <label className="flex items-center gap-2 rounded-lg border border-[#4a4a4a] bg-[#1e1e1e] px-3 transition focus-within:border-[#a9dd8e] focus-within:ring-1 focus-within:ring-[#a9dd8e]">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden className="shrink-0 text-zinc-400">
+                <circle cx="11" cy="11" r="7" />
+                <path d="M21 21l-4.3-4.3" />
+              </svg>
+              <span className="sr-only">Search cities or timezones</span>
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search cities or timezones"
+                aria-label="Search cities or timezones"
+                className="min-h-9 w-full bg-transparent text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+              />
+            </label>
+          </span>
+          <span className="block max-h-80 overflow-y-auto p-1">
+            {q ? (
+              all.length > 0 ? (
+                all.map(row)
+              ) : (
+                <span className="block px-2.5 py-3 text-sm text-zinc-500">
+                  No timezones match “{search.trim()}”.
+                </span>
+              )
+            ) : (
+              <>
+                <span className="block px-2.5 pb-1 pt-2 text-[11px] font-bold uppercase tracking-wider text-zinc-500">
+                  Suggestions
+                </span>
+                {suggestions.map(row)}
+                <span className="block px-2.5 pb-1 pt-2 text-[11px] font-bold uppercase tracking-wider text-zinc-500">
+                  All timezones
+                </span>
+                {all.map(row)}
+              </>
+            )}
+          </span>
         </span>
       ) : null}
     </span>
@@ -3686,7 +3944,20 @@ function SettingsFullView({ orgName, email, channels, groups, posts, betaOn, onT
   const [nameDraft, setNameDraft] = useState(profile?.displayName || orgName);
   const [backupEmail, setBackupEmail] = useState("");
   const [twoFactor, setTwoFactor] = useState(false);
-  const [timezone, setTimezone] = useState("Karachi");
+  const [tzSaved, setTzSaved] = useState(false);
+  const [tzError, setTzError] = useState("");
+  const tzMut = useMutation({
+    mutationFn: api.setAccountTimezone,
+    onSuccess: () => {
+      void settingsQueryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      setTzSaved(true);
+      setTzError("");
+    },
+    onError: (e) => {
+      setTzSaved(false);
+      setTzError(e instanceof Error ? e.message : "That timezone could not be saved — try again.");
+    },
+  });
   const [savedReplies, setSavedReplies] = useState<string[]>(() => loadLocal<string[]>("postboard-saved-replies", []));
   const [newReply, setNewReply] = useState("");
   const [extraTags, setExtraTags] = useState<string[]>(() => loadLocal<string[]>("postboard-tags-extra", []));
@@ -3797,7 +4068,23 @@ function SettingsFullView({ orgName, email, channels, groups, posts, betaOn, onT
                     </dd>
                   </div>
                 ))}
-                <div className="flex items-center justify-between py-3"><dt className="text-zinc-300">Timezone</dt><dd><MenuSelect value={timezone} onChange={(v) => { setTimezone(v); const next = { ...prefs, timezone: v }; setPrefs(next); saveLocal("postboard-prefs", next); setPrefsSaved(true); }} ariaLabel="Timezone preference" variant="box" options={[{ value: "Karachi", label: "Asia/Karachi" }]} /></dd></div>
+                <div className="py-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <dt className="text-zinc-300">Timezone</dt>
+                    <dd>
+                      <TimezonePicker
+                        value={normalizeTz(profile?.timezone)}
+                        onChange={(v) => { setTzSaved(false); setTzError(""); tzMut.mutate({ timezone: v }); }}
+                        ariaLabel="Timezone preference"
+                        variant="box"
+                        align="right"
+                      />
+                    </dd>
+                  </div>
+                  <p className="mt-1.5 text-xs leading-relaxed text-zinc-500">Used as the default timezone for new connected channels and for sending email notifications. Also used for calculating your posting streaks.</p>
+                  {tzError ? <p role="alert" className="mt-1.5 text-xs font-semibold text-red-400">{tzError}</p> : null}
+                  {tzSaved ? <p role="status" className="mt-1.5 text-xs font-semibold text-[#a9dd8e]">Timezone saved for your account.</p> : null}
+                </div>
               </dl>
               <p className="mt-3 text-sm" role="status">{prefsSaved ? <span className="font-semibold text-[#a9dd8e]">Preferences saved on this device.</span> : <span className="text-zinc-500">Changes save as you pick them and apply on this device.</span>}</p>
             </div>
@@ -4157,6 +4444,23 @@ export function App() {
       // storage unavailable — the choice just won't persist
     }
   }, [calView]);
+  // Calendar display timezone: a device-local choice (like Week/Month);
+  // until one is made, the calendar follows the account timezone.
+  const [calTzChoice, setCalTzChoice] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem("postboard-cal-tz") ?? "";
+    } catch {
+      return "";
+    }
+  });
+  const chooseCalTz = (v: string) => {
+    setCalTzChoice(v);
+    try {
+      window.localStorage.setItem("postboard-cal-tz", v);
+    } catch {
+      // storage unavailable — the choice just won't persist
+    }
+  };
   const [monthOffset, setMonthOffset] = useState(0);
   const { open: calMenuOpen, setOpen: setCalMenuOpen, toggle: toggleCalMenu, ref: calMenuRef } =
     useDropdown<HTMLSpanElement>();
@@ -4358,7 +4662,20 @@ export function App() {
       setCaptionOverrides(ov);
     } catch { setCaptionOverrides({}); }
     setSelected(p.targets.map((t) => t.channelId));
-    setScheduleInput(p.scheduledAt ? pktInputFromISO(p.scheduledAt) : "");
+    // The composer shows the time in the post's first channel's zone.
+    const firstTargetChannel = p.targets
+      .map((t) => channels.find((c) => c.id === t.channelId))
+      .find(Boolean);
+    setScheduleInput(
+      p.scheduledAt
+        ? zonedInputFromISO(
+            p.scheduledAt,
+            firstTargetChannel
+              ? normalizeTz(firstTargetChannel.schedule.timezone)
+              : accountTz,
+          )
+        : "",
+    );
     setSchedMode(p.scheduledAt ? "schedule" : "queue");
     setFormError("");
     setPickerOpen(false);
@@ -4391,10 +4708,21 @@ export function App() {
     else setComposerOpen(false);
   }
 
-  function openComposerAt(dayKey: string, hour: number) {
+  /** Opens the composer at a wall-clock moment expressed in `fromTz`
+   * (a calendar day in the calendar's display zone, or a channel's slot in
+   * that channel's zone), shown in the composer's own zone so the picked
+   * moment itself never shifts. */
+  function openComposerAt(
+    dayKey: string,
+    hour: number,
+    minute: number,
+    fromTz: string,
+    inputTz?: string,
+  ) {
     resetComposer();
     setSchedMode("schedule");
-    setScheduleInput(`${dayKey}T${String(hour).padStart(2, "0")}:00`);
+    const instant = zonedWallToISO(dayKey, hour, minute, fromTz);
+    setScheduleInput(zonedInputFromISO(instant, inputTz ?? composerTz));
     setComposerOpen(true);
   }
 
@@ -4524,7 +4852,7 @@ export function App() {
       firstComment: firstComment.trim(),
       libraryItemId,
       channelIds: selected,
-      scheduledAt: mode === "schedule" ? isoFromPktInput(scheduleInput) : null,
+      scheduledAt: mode === "schedule" ? isoFromZonedInput(scheduleInput, composerTz) : null,
     };
   }
 
@@ -4538,14 +4866,14 @@ export function App() {
       setFormError("Tick at least one channel to post to.");
       return;
     }
-    if (mode === "schedule" && !isoFromPktInput(scheduleInput)) {
-      setFormError("Pick a date and time for the schedule (Asia/Karachi).");
+    if (mode === "schedule" && !isoFromZonedInput(scheduleInput, composerTz)) {
+      setFormError(`Pick a date and time for the schedule (${composerTz}).`);
       return;
     }
     if (mode === "schedule") {
-      const when = isoFromPktInput(scheduleInput);
+      const when = isoFromZonedInput(scheduleInput, composerTz);
       if (when && new Date(when).getTime() <= Date.now()) {
-        setFormError("That time is in the past (Asia/Karachi) — pick a future date and time.");
+        setFormError(`That time is in the past (${composerTz}) — pick a future date and time.`);
         return;
       }
     }
@@ -4588,6 +4916,22 @@ export function App() {
   const posts = data?.posts ?? [];
   const library = data?.library ?? [];
   const stats = data?.stats;
+
+  /* ---------- Timezones in play ---------- */
+  // Account zone: saved on the account (Settings > Preferences); the
+  // default for new channels, streaks and anywhere no channel zone applies.
+  const accountTz = normalizeTz(profile?.timezone);
+  // Composer zone (Buffer has no composer picker): the picked channels'
+  // zone — the first picked channel's when they differ — else the account's.
+  const composerTz = (() => {
+    for (const id of selected) {
+      const ch = channels.find((c) => c.id === id);
+      if (ch) return normalizeTz(ch.schedule.timezone);
+    }
+    return accountTz;
+  })();
+  // Calendar display zone: the calendar button's choice, else the account's.
+  const calTz = calTzChoice ? normalizeTz(calTzChoice) : accountTz;
 
   const queuePosts = useMemo(
     () =>
@@ -4651,23 +4995,25 @@ export function App() {
   const publishCount = stats ? stats.queued + stats.scheduled + stats.drafts : 0;
 
   /* ---------- Home dashboard values (all live from dashboard data) ---------- */
-  const pktHourNow = Number(
+  // Home runs on the account timezone: greeting, date, the Weekly Pulse
+  // range and posting streaks are all calculated in it.
+  const acctHourNow = Number(
     new Intl.DateTimeFormat("en-GB", {
-      timeZone: "Asia/Karachi",
+      timeZone: accountTz,
       hour: "2-digit",
       hourCycle: "h23",
     }).format(new Date()),
   );
   const greeting =
-    pktHourNow < 12 ? "Good Morning" : pktHourNow < 17 ? "Good Afternoon" : "Good Evening";
+    acctHourNow < 12 ? "Good Morning" : acctHourNow < 17 ? "Good Afternoon" : "Good Evening";
   const homeDateLabel = new Intl.DateTimeFormat("en-US", {
-    timeZone: "Asia/Karachi",
+    timeZone: accountTz,
     weekday: "short",
     month: "short",
     day: "numeric",
     year: "numeric",
   }).format(new Date());
-  const homeTodayKey = pktTodayKey();
+  const homeTodayKey = tzDayKey(new Date().toISOString(), accountTz);
   const homeWeekStartKey = sundayKeyOf(homeTodayKey);
   const homeWeekEndKey = shiftDayKey(homeWeekStartKey, 6);
   const pulseRangeLabel = (() => {
@@ -4679,14 +5025,14 @@ export function App() {
   })();
   const pulsePosts = publishedPosts.filter((p) => {
     if (!p.publishedAt) return false;
-    const k = pktDayKey(p.publishedAt);
+    const k = tzDayKey(p.publishedAt, accountTz);
     return k >= homeWeekStartKey && k <= homeWeekEndKey;
   });
   const weekStreak = (() => {
     const weekKeys = new Set(
       publishedPosts
         .filter((p) => p.publishedAt)
-        .map((p) => sundayKeyOf(pktDayKey(p.publishedAt as string))),
+        .map((p) => sundayKeyOf(tzDayKey(p.publishedAt as string, accountTz))),
     );
     let streak = 0;
     let cursor = homeWeekStartKey;
@@ -4716,43 +5062,54 @@ export function App() {
     [posts],
   );
   const renderUpcomingSlots = (limit: number) => {
-    const items: { ch: Channel; dayKey: string; t: string }[] = [];
-    for (let off = 0; off < 7 && items.length < limit; off++) {
-      const dk = shiftDayKey(todayKey, off);
-      const dow = new Date(`${dk}T12:00:00Z`).getUTCDay();
-      for (const ch of channels) {
+    // Each channel's slots are wall-clock times in that channel's own
+    // timezone: "today" and the slot instants are computed per channel.
+    const nowMs = Date.now();
+    const found: { ch: Channel; dayKey: string; t: string; at: number }[] = [];
+    for (const ch of channels) {
+      const chTz = normalizeTz(ch.schedule.timezone);
+      const chToday = tzDayKey(new Date(nowMs).toISOString(), chTz);
+      for (let off = 0; off < 7; off++) {
+        const dk = shiftDayKey(chToday, off);
+        const dow = new Date(`${dk}T12:00:00Z`).getUTCDay();
         const cfg = ch.schedule.days.find((d) => d.day === dow);
         if (!cfg?.enabled) continue;
         for (const t of cfg.times) {
-          if (new Date(`${dk}T${t}:00+05:00`).getTime() <= Date.now()) continue;
-          items.push({ ch, dayKey: dk, t });
-          if (items.length >= limit) break;
+          const at = new Date(
+            zonedWallToISO(dk, Number(t.split(":")[0] ?? 0), Number(t.split(":")[1] ?? 0), chTz),
+          ).getTime();
+          if (at <= nowMs) continue;
+          found.push({ ch, dayKey: dk, t, at });
         }
-        if (items.length >= limit) break;
       }
     }
+    found.sort((a, b) => a.at - b.at);
+    const items = found.slice(0, limit);
     if (items.length === 0) {
       return <p className="mt-3 text-sm text-zinc-500">No upcoming posting slots in the next 7 days — add posting times in a channel&apos;s Posting Schedule (Channels → gear).</p>;
     }
     return (
       <ul className="mt-3 space-y-2">
-        {items.map(({ ch, dayKey, t }) => (
-          <li key={`up-${ch.id}-${dayKey}-${t}`}>
-            <button
-              type="button"
-              onClick={() => { openComposerAt(dayKey, Number(t.split(":")[0] ?? 9)); setSelected([ch.id]); }}
-              aria-label={`New post for ${ch.displayName || ch.handle} on ${dayKey} at ${t}`}
-              className="flex w-full items-center gap-3 rounded-xl border border-[#2b2b2b] bg-[#1b1b1b] px-4 py-3 text-left hover:bg-[#202020]"
-            >
-              <ChannelAvatar channel={ch} size={36} />
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-sm font-semibold text-zinc-100">{ch.displayName || ch.handle}</span>
-                <span className="block text-xs text-zinc-500">{PLATFORM_META[ch.platform].label} · {slotLabel(t)} · {dayParts(dayKey).weekday} {dayParts(dayKey).dayNum} {dayParts(dayKey).monthShort}</span>
-              </span>
-              <span className="text-sm font-semibold text-[#a9dd8e]">+ New</span>
-            </button>
-          </li>
-        ))}
+        {items.map(({ ch, dayKey, t }) => {
+          const chTz = normalizeTz(ch.schedule.timezone);
+          return (
+            <li key={`up-${ch.id}-${dayKey}-${t}`}>
+              <button
+                type="button"
+                onClick={() => { openComposerAt(dayKey, Number(t.split(":")[0] ?? 9), Number(t.split(":")[1] ?? 0), chTz, chTz); setSelected([ch.id]); }}
+                aria-label={`New post for ${ch.displayName || ch.handle} on ${dayKey} at ${t}`}
+                className="flex w-full items-center gap-3 rounded-xl border border-[#2b2b2b] bg-[#1b1b1b] px-4 py-3 text-left hover:bg-[#202020]"
+              >
+                <ChannelAvatar channel={ch} size={36} />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-semibold text-zinc-100">{ch.displayName || ch.handle}</span>
+                  <span className="block text-xs text-zinc-500">{PLATFORM_META[ch.platform].label} · {slotLabel(t)} · {dayParts(dayKey).weekday} {dayParts(dayKey).dayNum} {dayParts(dayKey).monthShort}</span>
+                </span>
+                <span className="text-sm font-semibold text-[#a9dd8e]">+ New</span>
+              </button>
+            </li>
+          );
+        })}
       </ul>
     );
   };
@@ -4866,18 +5223,20 @@ export function App() {
     }
   }, [effectiveSelectedPlatforms, previewPlatform]);
 
-  const todayKey = pktTodayKey();
-  const weekStartKey = sundayKeyOf(shiftDayKey(todayKey, weekOffset * 7));
-  const weekDays = Array.from({ length: 7 }, (_, i) => shiftDayKey(weekStartKey, i));
-  const rangeLabel = (() => {
-    const s = dayParts(weekDays[0] ?? weekStartKey);
-    const e = dayParts(weekDays[6] ?? weekStartKey);
+  // The calendar renders in its display zone (calTz): its own today, week
+  // and month anchors, so switching the zone re-places every post.
+  const calTodayKey = tzDayKey(new Date().toISOString(), calTz);
+  const calWeekStartKey = sundayKeyOf(shiftDayKey(calTodayKey, weekOffset * 7));
+  const calWeekDays = Array.from({ length: 7 }, (_, i) => shiftDayKey(calWeekStartKey, i));
+  const calRangeLabel = (() => {
+    const s = dayParts(calWeekDays[0] ?? calWeekStartKey);
+    const e = dayParts(calWeekDays[6] ?? calWeekStartKey);
     if (s.monthYear === e.monthYear) return s.monthYear;
     if (s.year === e.year) return `${s.monthShort}–${e.monthShort} ${s.year}`;
     return `${s.monthShort} ${s.year} – ${e.monthShort} ${e.year}`;
   })();
-  const monthAnchor = (() => {
-    const [ty = 1970, tm = 1] = todayKey.split("-").map(Number);
+  const calMonthAnchor = (() => {
+    const [ty = 1970, tm = 1] = calTodayKey.split("-").map(Number);
     const total = ty * 12 + (tm - 1) + monthOffset;
     const y = Math.floor(total / 12);
     const m = total - y * 12 + 1;
@@ -5692,7 +6051,7 @@ export function App() {
                     ]}
                   />
                   <TagsMenu tags={allTags} counts={tagCounts} selected={selectedTags} onToggle={toggleTagFilter} onClearAll={() => setSelectedTags([])} />
-                  <MenuSelect value="karachi" onChange={() => undefined} ariaLabel="Timezone" options={[{ value: "karachi", label: "Karachi" }]} />
+                  <TimezonePicker value={calTz} onChange={chooseCalTz} ariaLabel="Calendar display timezone" variant="header" />
                 </div>
               ) : null}
             </div>
@@ -5744,7 +6103,7 @@ export function App() {
                 </button>
               </span>
               <span className="text-[15px] font-medium text-zinc-100">
-                {calView === "week" ? rangeLabel : monthAnchor.label}
+                {calView === "week" ? calRangeLabel : calMonthAnchor.label}
               </span>
               <button
                 type="button"
@@ -5834,12 +6193,7 @@ export function App() {
                   ) : null}
                   No Date
                 </button>
-                <MenuSelect
-                  value="karachi"
-                  onChange={() => undefined}
-                  ariaLabel="Timezone"
-                  options={[{ value: "karachi", label: "Karachi" }]}
-                />
+                <TimezonePicker value={calTz} onChange={chooseCalTz} ariaLabel="Calendar display timezone" variant="header" align="right" />
               </span>
             </div>
           ) : null}
@@ -6264,14 +6618,16 @@ export function App() {
                   <p className="text-sm text-[var(--dim)]">Nothing in the queue. Today&apos;s posting slots:</p>
                   <ul className="mt-3 space-y-2">
                     {channels.flatMap((ch) => {
-                      const todayDow = new Date(`${todayKey}T12:00:00Z`).getUTCDay();
+                      const chTz = normalizeTz(ch.schedule.timezone);
+                      const chTodayKey = tzDayKey(new Date().toISOString(), chTz);
+                      const todayDow = new Date(`${chTodayKey}T12:00:00Z`).getUTCDay();
                       const dayCfg = ch.schedule.days.find((d) => d.day === todayDow);
-                      const times = dayCfg?.enabled ? dayCfg.times.filter((t) => new Date(`${todayKey}T${t}:00+05:00`).getTime() > Date.now()) : [];
+                      const times = dayCfg?.enabled ? dayCfg.times.filter((t) => new Date(zonedWallToISO(chTodayKey, Number(t.split(":")[0] ?? 0), Number(t.split(":")[1] ?? 0), chTz)).getTime() > Date.now()) : [];
                       return times.map((t) => (
                         <li key={`q-${ch.id}-${t}`}>
                           <button
                             type="button"
-                            onClick={() => openComposerAt(todayKey, Number(t.split(":")[0] ?? 9))}
+                            onClick={() => { openComposerAt(chTodayKey, Number(t.split(":")[0] ?? 9), Number(t.split(":")[1] ?? 0), chTz, chTz); setSelected([ch.id]); }}
                             aria-label={`New post for ${ch.displayName || ch.handle} at ${t}`}
                             className="flex w-full items-center gap-3 rounded-xl border border-[#2b2b2b] bg-[#1b1b1b] px-4 py-3 text-left hover:bg-[#202020]"
                           >
@@ -6315,20 +6671,22 @@ export function App() {
             calView === "week" ? (
               <WeekCalendarView
                 posts={calendarPosts}
-                weekDays={weekDays}
-                todayKey={todayKey}
+                weekDays={calWeekDays}
+                todayKey={calTodayKey}
+                tz={calTz}
                 onEdit={loadPostIntoComposer}
                 onCreate={openComposer}
-                onCreateAt={openComposerAt}
+                onCreateAt={(key, hour) => openComposerAt(key, hour, 0, calTz)}
               />
             ) : (
               <MonthCalendarView
                 posts={calendarPosts}
-                monthFirstKey={monthAnchor.firstKey}
-                todayKey={todayKey}
+                monthFirstKey={calMonthAnchor.firstKey}
+                todayKey={calTodayKey}
+                tz={calTz}
                 onEdit={loadPostIntoComposer}
                 onCreate={openComposer}
-                onCreateAt={(key) => openComposerAt(key, 10)}
+                onCreateAt={(key) => openComposerAt(key, 10, 0, calTz)}
               />
             )
           ) : view === "create" ? (
@@ -6529,14 +6887,16 @@ export function App() {
                   {showPostingTimes ? (
                     <ul className="mt-3 space-y-2">
                       {channels.flatMap((ch) => {
-                        const todayDow = new Date(`${todayKey}T12:00:00Z`).getUTCDay();
+                        const chTz = normalizeTz(ch.schedule.timezone);
+                        const chTodayKey = tzDayKey(new Date().toISOString(), chTz);
+                        const todayDow = new Date(`${chTodayKey}T12:00:00Z`).getUTCDay();
                         const dayCfg = ch.schedule.days.find((d) => d.day === todayDow);
-                        const times = dayCfg?.enabled ? dayCfg.times.filter((t) => new Date(`${todayKey}T${t}:00+05:00`).getTime() > Date.now()) : [];
+                        const times = dayCfg?.enabled ? dayCfg.times.filter((t) => new Date(zonedWallToISO(chTodayKey, Number(t.split(":")[0] ?? 0), Number(t.split(":")[1] ?? 0), chTz)).getTime() > Date.now()) : [];
                         return times.map((t) => (
                           <li key={`${ch.id}-${t}`}>
                             <button
                               type="button"
-                              onClick={() => openComposerAt(todayKey, Number(t.split(":")[0] ?? 9))}
+                              onClick={() => { openComposerAt(chTodayKey, Number(t.split(":")[0] ?? 9), Number(t.split(":")[1] ?? 0), chTz, chTz); setSelected([ch.id]); }}
                               aria-label={`New post for ${ch.displayName || ch.handle} at ${t}`}
                               className="flex w-full items-center gap-3 rounded-xl border border-[#2b2b2b] bg-[#1b1b1b] px-4 py-3 text-left hover:bg-[#202020]"
                             >
@@ -8107,12 +8467,12 @@ export function App() {
                   <span className="ml-auto flex flex-wrap items-center gap-2">
                     {schedMode === "schedule" ? (
                       <label className="flex flex-col gap-1">
-                        <span className="text-xs font-semibold text-zinc-400">Date &amp; time (Asia/Karachi)</span>
+                        <span className="text-xs font-semibold text-zinc-400">Date &amp; time ({composerTz})</span>
                         <input
                           type="datetime-local"
                           value={scheduleInput}
                           onChange={(e) => setScheduleInput(e.target.value)}
-                          aria-label="Schedule date and time in Asia/Karachi"
+                          aria-label={`Schedule date and time in ${composerTz}`}
                           className="min-h-10 rounded-lg border border-[#3a3a3a] bg-[#262626] px-2.5 py-1.5 text-sm text-zinc-100 [color-scheme:dark]"
                         />
                       </label>
@@ -8665,6 +9025,7 @@ function WeekCalendarView({
   posts,
   weekDays,
   todayKey,
+  tz,
   onEdit,
   onCreate,
   onCreateAt,
@@ -8672,6 +9033,7 @@ function WeekCalendarView({
   posts: Post[];
   weekDays: string[];
   todayKey: string;
+  tz: string;
   onEdit: (p: Post) => void;
   onCreate: () => void;
   onCreateAt: (dayKey: string, hour: number) => void;
@@ -8681,7 +9043,7 @@ function WeekCalendarView({
   );
   const scheduled = posts.filter((p) => p.scheduledAt);
   const weekHasPosts = weekDays.some((key) =>
-    scheduled.some((p) => p.scheduledAt && pktDayKey(p.scheduledAt) === key),
+    scheduled.some((p) => p.scheduledAt && tzDayKey(p.scheduledAt, tz) === key),
   );
   return (
     <section aria-label="Calendar">
@@ -8740,8 +9102,8 @@ function WeekCalendarView({
                   .filter(
                     (p) =>
                       p.scheduledAt &&
-                      pktDayKey(p.scheduledAt) === key &&
-                      slot.test(pktHour(p.scheduledAt)),
+                      tzDayKey(p.scheduledAt, tz) === key &&
+                      slot.test(tzHour(p.scheduledAt, tz)),
                   )
                   .sort(
                     (a, b) =>
@@ -8769,7 +9131,7 @@ function WeekCalendarView({
                       +
                     </button>
                     {key === todayKey ? (() => {
-                      const parts = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Karachi", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(new Date());
+                      const parts = new Intl.DateTimeFormat("en-GB", { timeZone: tz, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(new Date());
                       const hh = Number(parts.find((x) => x.type === "hour")?.value ?? 0);
                       const mm = Number(parts.find((x) => x.type === "minute")?.value ?? 0);
                       if (!slot.test(hh)) return null;
@@ -8809,7 +9171,7 @@ function WeekCalendarView({
           </button>
         </div>
       ) : null}
-      <p className="px-4 pt-3 text-xs text-[var(--dim)] sm:px-6">Times in PKT (UTC+5).</p>
+      <p className="px-4 pt-3 text-xs text-[var(--dim)] sm:px-6">Times in {tzCityName(tz)} ({gmtOffsetLabel(tz)}).</p>
     </section>
   );
 }
@@ -8818,6 +9180,7 @@ function MonthCalendarView({
   posts,
   monthFirstKey,
   todayKey,
+  tz,
   onEdit,
   onCreate,
   onCreateAt,
@@ -8825,6 +9188,7 @@ function MonthCalendarView({
   posts: Post[];
   monthFirstKey: string;
   todayKey: string;
+  tz: string;
   onEdit: (p: Post) => void;
   onCreate: () => void;
   onCreateAt: (dayKey: string) => void;
@@ -8841,7 +9205,7 @@ function MonthCalendarView({
   const cells = Array.from({ length: cellCount }, (_, i) => shiftDayKey(startKey, i));
   const monthPrefix = monthFirstKey.slice(0, 7);
   const monthHasPosts = cells.some((key) =>
-    scheduled.some((p) => p.scheduledAt && pktDayKey(p.scheduledAt) === key),
+    scheduled.some((p) => p.scheduledAt && tzDayKey(p.scheduledAt, tz) === key),
   );
   return (
     <section aria-label="Calendar — month view">
@@ -8888,7 +9252,7 @@ function MonthCalendarView({
               const inMonth = key.slice(0, 7) === monthPrefix;
               const isToday = key === todayKey;
               const dayPosts = scheduled
-                .filter((p) => p.scheduledAt && pktDayKey(p.scheduledAt) === key)
+                .filter((p) => p.scheduledAt && tzDayKey(p.scheduledAt, tz) === key)
                 .sort(
                   (a, b) =>
                     new Date(a.scheduledAt ?? 0).getTime() -
@@ -8952,7 +9316,7 @@ function MonthCalendarView({
                             ) : null}
                             <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-zinc-100">
                               {p.scheduledAt
-                                ? `${hourLabel(pktHour(p.scheduledAt))} · `
+                                ? `${hourLabel(tzHour(p.scheduledAt, tz))} · `
                                 : ""}
                               {p.title || p.content}
                             </span>
@@ -8987,7 +9351,7 @@ function MonthCalendarView({
           </button>
         </div>
       ) : null}
-      <p className="px-4 pt-3 text-xs text-[var(--dim)] sm:px-6">Times in PKT (UTC+5).</p>
+      <p className="px-4 pt-3 text-xs text-[var(--dim)] sm:px-6">Times in {tzCityName(tz)} ({gmtOffsetLabel(tz)}).</p>
     </section>
   );
 }
@@ -9550,12 +9914,12 @@ function ChannelSettings({
               <span className="block text-zinc-400">Time zone used for scheduling queue for this channel</span>
             </span>
             <span className="ml-auto">
-              <MenuSelect
-                value={schedule.timezone}
+              <TimezonePicker
+                value={normalizeTz(schedule.timezone)}
                 onChange={(v) => persist({ ...schedule, timezone: v })}
                 ariaLabel="Time zone for this channel"
                 variant="box"
-                options={[{ value: "Karachi", label: "🌐 Karachi" }]}
+                align="right"
               />
             </span>
           </div>
