@@ -89,9 +89,91 @@ interface Schedule {
   days: z.infer<typeof scheduleDay>[];
 }
 
+/* ---------- Timezones ---------- */
+
+/** The account/channel default zone. Schedules saved before real timezone
+ * support stored the bare city name "Karachi"; that value (and anything
+ * unrecognised) normalises to this IANA id. */
+const DEFAULT_TIMEZONE = "Asia/Karachi";
+
+function isValidTimezone(v: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: v });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeTimezone(v: unknown): string {
+  if (typeof v !== "string" || !v) return DEFAULT_TIMEZONE;
+  const candidate = v === "Karachi" ? DEFAULT_TIMEZONE : v;
+  return isValidTimezone(candidate) ? candidate : DEFAULT_TIMEZONE;
+}
+
+const dtfCache = new Map<string, Intl.DateTimeFormat>();
+function dtfFor(tz: string): Intl.DateTimeFormat {
+  let f = dtfCache.get(tz);
+  if (!f) {
+    f = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+    dtfCache.set(tz, f);
+  }
+  return f;
+}
+
+/** Minutes east of UTC for `tz` at `date` (DST-aware, via Intl). */
+function tzOffsetMinutes(tz: string, date: Date): number {
+  const parts = dtfFor(tz).formatToParts(date);
+  const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? 0);
+  const asUtc = Date.UTC(
+    get("year"),
+    get("month") - 1,
+    get("day"),
+    get("hour"),
+    get("minute"),
+    get("second"),
+  );
+  return Math.round((asUtc - Math.floor(date.getTime() / 1000) * 1000) / 60000);
+}
+
+/** The UTC instant of a wall-clock time in `tz`. */
+function zonedTimeToDate(
+  tz: string,
+  y: number,
+  mo: number,
+  d: number,
+  hh: number,
+  mm: number,
+): Date {
+  const guess = Date.UTC(y, mo - 1, d, hh, mm);
+  let utc = guess - tzOffsetMinutes(tz, new Date(guess)) * 60000;
+  const refined = guess - tzOffsetMinutes(tz, new Date(utc)) * 60000;
+  if (refined !== utc) utc = refined;
+  return new Date(utc);
+}
+
+/** The calendar date (y/mo/d) that `date` falls on in `tz`. */
+function zoneDateParts(
+  tz: string,
+  date: Date,
+): { y: number; mo: number; d: number } {
+  const parts = dtfFor(tz).formatToParts(date);
+  const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? 0);
+  return { y: get("year"), mo: get("month"), d: get("day") };
+}
+
 function defaultSchedule(): Schedule {
   return {
-    timezone: "Karachi",
+    timezone: DEFAULT_TIMEZONE,
     goalPerWeek: null,
     days: Array.from({ length: 7 }, (_, day) => ({
       day,
@@ -116,7 +198,7 @@ function parseSchedule(json: string): Schedule {
       };
     });
     return {
-      timezone: typeof raw.timezone === "string" && raw.timezone ? raw.timezone : "Karachi",
+      timezone: normalizeTimezone(raw.timezone),
       goalPerWeek: typeof raw.goalPerWeek === "number" ? raw.goalPerWeek : null,
       days,
     };
@@ -287,10 +369,10 @@ async function channelsByIds(
 }
 
 /**
- * The next free posting slot for a set of channels, in Asia/Karachi time.
- * Unions every selected channel's enabled slots, skips slots already taken
- * by queued/scheduled posts, and returns the earliest one after now.
- * (Ported unchanged from the original.)
+ * The next free posting slot for a set of channels. Each channel's slots
+ * are wall-clock times in that channel's own timezone; the result unions
+ * every selected channel's enabled slots, skips slots already taken by
+ * queued/scheduled posts, and returns the earliest instant after now.
  */
 async function nextAvailableSlot(
   db: Db,
@@ -324,35 +406,40 @@ async function nextAvailableSlot(
     if (at) taken.add(Math.floor(at.getTime() / 60000));
   }
   const now = new Date();
-  const pktParts = (d: Date) =>
-    new Intl.DateTimeFormat("en-CA", {
-      timeZone: "Asia/Karachi",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-    }).format(d);
-  const todayStr = pktParts(now);
-  const [ty = 1970, tm = 1, td = 1] = todayStr.split("-").map(Number);
   let best: Date | null = null;
-  for (let offset = 0; offset <= 21; offset++) {
-    const base = new Date(Date.UTC(ty, tm - 1, td + offset, 12, 0, 0));
-    const weekday = base.getUTCDay();
-    const y = base.getUTCFullYear();
-    const mo = base.getUTCMonth();
-    const da = base.getUTCDate();
-    for (const sched of schedules) {
+  for (const sched of schedules) {
+    const tz = normalizeTimezone(sched.timezone);
+    const today = zoneDateParts(tz, now);
+    for (let offset = 0; offset <= 21; offset++) {
+      const base = new Date(Date.UTC(today.y, today.mo - 1, today.d + offset, 12, 0, 0));
+      const weekday = base.getUTCDay();
       const dayCfg = sched.days.find((d) => d.day === weekday);
       if (!dayCfg || !dayCfg.enabled) continue;
       for (const t of dayCfg.times) {
         const [hh = 0, mm = 0] = t.split(":").map(Number);
-        // PKT is UTC+5 year-round.
-        const candidate = new Date(Date.UTC(y, mo, da, hh - 5, mm));
+        const candidate = zonedTimeToDate(
+          tz,
+          base.getUTCFullYear(),
+          base.getUTCMonth() + 1,
+          base.getUTCDate(),
+          hh,
+          mm,
+        );
         if (candidate.getTime() <= now.getTime() + 60_000) continue;
         if (taken.has(Math.floor(candidate.getTime() / 60000))) continue;
         if (!best || candidate.getTime() < best.getTime()) best = candidate;
       }
+      // Once a whole further day in this zone starts after the best
+      // candidate found so far, this schedule can offer nothing earlier.
+      if (
+        best &&
+        offset >= 1 &&
+        zonedTimeToDate(tz, base.getUTCFullYear(), base.getUTCMonth() + 1, base.getUTCDate(), 0, 0).getTime() >
+          best.getTime()
+      ) {
+        break;
+      }
     }
-    if (best && offset >= 1) break;
   }
   return best;
 }
@@ -388,6 +475,7 @@ function serProfile(r: UserDoc): Profile {
     avatarUrl: blobUrl(r.avatarBlobKey ?? null) ?? r.googleAvatarUrl ?? null,
     googleAvatarUrl: r.googleAvatarUrl ?? null,
     hasCustomAvatar: !!r.avatarBlobKey,
+    timezone: normalizeTimezone(r.timezone),
     createdAt: toIsoRequired(r.createdAt),
     lastLoginAt: toIsoRequired(r.lastLoginAt),
   };
@@ -678,6 +766,25 @@ export const Actions: Record<string, ActionDef> = {
     },
   }),
 
+  setAccountTimezone: defineAction({
+    request: z.object({ ...authField,
+      timezone: z.string().trim().min(1).max(60),
+    }),
+    handler: async (db, args): Promise<{ profile: Profile }> => {
+      const user = await requireUser(db, args.sessionToken);
+      if (!isValidTimezone(args.timezone)) {
+        throw new Error("That is not a recognised timezone — pick one from the list.");
+      }
+      await db
+        .collection(COLLECTIONS.users)
+        .doc(String(user.id))
+        .update({ timezone: args.timezone });
+      const updated =
+        (await getDocById<UserDoc>(db, COLLECTIONS.users, user.id)) ?? user;
+      return { profile: serProfile(updated) };
+    },
+  }),
+
   getDashboard: defineAction({
     request: z.object({ ...authField }),
     handler: async (db, args): Promise<Dashboard> => {
@@ -817,7 +924,11 @@ export const Actions: Record<string, ActionDef> = {
         avatarBlobKey: null,
         connected: args.connected ? 1 : 0,
         connectionNote: null,
-        scheduleJson: "",
+        // New channels inherit the account timezone (Buffer behaviour).
+        scheduleJson: JSON.stringify({
+          ...defaultSchedule(),
+          timezone: normalizeTimezone(user.timezone),
+        }),
         createdAt: Timestamp.now(),
       };
       await db.collection(COLLECTIONS.channels).doc(String(id)).set(row);
@@ -1100,7 +1211,7 @@ export const Actions: Record<string, ActionDef> = {
   updateChannelSchedule: defineAction({
     request: z.object({ ...authField,
       channelId: z.number().int(),
-      timezone: z.string().trim().min(1).max(60).default("Karachi"),
+      timezone: z.string().trim().min(1).max(60).default(DEFAULT_TIMEZONE),
       goalPerWeek: z.number().int().min(1).max(50).nullable().default(null),
       days: z.array(scheduleDay).length(7),
     }),
@@ -1115,7 +1226,7 @@ export const Actions: Record<string, ActionDef> = {
           times: [...new Set(d.times)].sort(),
         }));
       const schedule: Schedule = {
-        timezone: args.timezone,
+        timezone: normalizeTimezone(args.timezone),
         goalPerWeek: args.goalPerWeek,
         days,
       };

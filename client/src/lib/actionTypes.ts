@@ -35,6 +35,8 @@ export interface Profile {
   avatarUrl: string | null;
   googleAvatarUrl: string | null;
   hasCustomAvatar: boolean;
+  /** The account's IANA timezone — default for new channels. */
+  timezone: string;
   createdAt: string;
   lastLoginAt: string;
 }
@@ -171,6 +173,7 @@ export interface Actions {
   getSession: Call<{ profile: Profile | null }>;
   logout: Call<Ok>;
   updateProfile: Call<{ profile: Profile }>;
+  setAccountTimezone: Call<{ profile: Profile }>;
   getDashboard: Call<Dashboard>;
   createGroup: Call<{ group: Group }>;
   renameGroup: Call<Ok>;

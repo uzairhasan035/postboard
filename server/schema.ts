@@ -63,6 +63,10 @@ export interface UserDoc {
   displayName: string;
   googleAvatarUrl: string | null;
   avatarBlobKey: string | null;
+  /** The account's IANA timezone (e.g. "Asia/Karachi"): the default zone
+   * for new channels, email notifications and posting streaks. Absent on
+   * accounts created before timezone support — read as Asia/Karachi. */
+  timezone?: string;
   createdAt: Timestamp;
   lastLoginAt: Timestamp;
 }
