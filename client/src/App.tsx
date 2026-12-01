@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { fileToBase64 } from "./lib/fileToBase64";
 import { api, readSessionToken, storeSessionToken, type ApiResponse } from "./api";
@@ -1123,7 +1123,244 @@ function ProfileAvatar({ profile, size = 36, rounded = "rounded-lg" }: { profile
   );
 }
 
-function LoginScreen({ onSignedIn }: { onSignedIn: (token: string, profile: Profile) => void }) {
+/* ---------- Public header, footer and Privacy Policy page (/privacy) ---------- */
+
+const LANDING_PLATFORMS: { key: string; label: string }[] = [
+  { key: "instagram", label: "Instagram" },
+  { key: "facebook", label: "Facebook" },
+  { key: "tiktok", label: "TikTok" },
+  { key: "linkedin", label: "LinkedIn" },
+  { key: "youtube", label: "YouTube" },
+  { key: "threads", label: "Threads" },
+  { key: "x", label: "X" },
+];
+
+function LandingNavMenu({ label, items, onGo }: { label: string; items: { label: string; target: string }[]; onGo: (id: string) => void }) {
+  const { open, setOpen, toggle, ref } = useDropdown<HTMLSpanElement>();
+  return (
+    <span ref={ref} className="relative inline-block">
+      <button type="button" onClick={toggle} aria-haspopup="menu" aria-expanded={open} className="flex min-h-10 items-center gap-1.5 rounded-full px-3 py-2 text-[15px] font-semibold text-[#12291a] hover:bg-[#12291a]/5">
+        {label}
+        <span aria-hidden className="text-[10px]">▾</span>
+      </button>
+      {open ? (
+        <span role="menu" aria-label={label} className="absolute left-0 top-full z-40 mt-1 block w-60 rounded-2xl border border-[#12291a]/10 bg-white p-1.5 shadow-[0_18px_50px_rgba(18,41,26,0.18)]">
+          {items.map((it) => (
+            <button key={it.label} type="button" role="menuitem" onClick={() => { setOpen(false); onGo(it.target); }} className="flex min-h-10 w-full items-center rounded-xl px-3 py-2 text-left text-sm font-medium text-[#12291a] hover:bg-[#f2f7ea]">
+              {it.label}
+            </button>
+          ))}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+function PostBoardLogo({ dark = false }: { dark?: boolean }) {
+  return (
+    <span className="inline-flex items-center gap-2.5">
+      <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#a9dd8e] text-[#14240c]">
+        <GridDots />
+      </span>
+      <span className={`font-display text-xl font-black tracking-tight ${dark ? "text-white" : "text-[#12291a]"}`}>PostBoard</span>
+    </span>
+  );
+}
+
+function LandingHeader({ onLogin, onGetStarted, onGoSection, onLogo }: { onLogin: () => void; onGetStarted: () => void; onGoSection: (id: string) => void; onLogo: () => void }) {
+  const [mobileNav, setMobileNav] = useState(false);
+  const go = (id: string) => {
+    setMobileNav(false);
+    onGoSection(id);
+  };
+  return (
+    <header className="sticky top-0 z-50 border-b border-[#12291a]/8 bg-[#fdfaf1]/95 backdrop-blur">
+      <div className="mx-auto flex max-w-7xl items-center gap-3 px-4 py-3 sm:px-6">
+        <button type="button" onClick={onLogo} aria-label="PostBoard — back to top" className="rounded-xl">
+          <PostBoardLogo />
+        </button>
+        <nav aria-label="Main" className="mx-auto hidden items-center gap-1 lg:flex">
+          <LandingNavMenu label="Features" onGo={go} items={[{ label: "Publish", target: "features" }, { label: "Create", target: "features" }, { label: "Community", target: "features" }, { label: "Insights", target: "features" }, { label: "AI Assistant", target: "ai-assistant" }]} />
+          <LandingNavMenu label="Integrations" onGo={go} items={[{ label: "Connect your channels", target: "connect" }, { label: "Supported platforms", target: "connect" }, { label: "Media library", target: "features" }]} />
+          <LandingNavMenu label="Made for" onGo={go} items={[{ label: "Creators", target: "about" }, { label: "Small brands", target: "about" }, { label: "Agencies", target: "about" }, { label: "Teams", target: "more" }]} />
+          <LandingNavMenu label="Resources" onGo={go} items={[{ label: "Guides & tips", target: "resources" }, { label: "Help & support", target: "support" }, { label: "About PostBoard", target: "about" }]} />
+          <button type="button" onClick={() => go("pricing")} className="min-h-10 rounded-full px-3 py-2 text-[15px] font-semibold text-[#12291a] hover:bg-[#12291a]/5">Pricing</button>
+        </nav>
+        <div className="ml-auto flex items-center gap-2 lg:ml-0">
+          <button type="button" onClick={onLogin} className="min-h-11 rounded-full border-2 border-[#12291a] px-5 font-display text-[15px] font-bold text-[#12291a] hover:bg-[#12291a] hover:text-white">Log in</button>
+          <button type="button" onClick={onGetStarted} className="hidden min-h-11 rounded-full bg-[#a9dd8e] px-5 font-display text-[15px] font-bold text-[#14240c] hover:bg-[#b9e79e] sm:block">Get started for free</button>
+          <button type="button" onClick={() => setMobileNav((v) => !v)} aria-expanded={mobileNav} aria-label="Menu" className="flex h-11 w-11 items-center justify-center rounded-full border border-[#12291a]/15 text-[#12291a] lg:hidden">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden><path d="M4 7h16M4 12h16M4 17h16" /></svg>
+          </button>
+        </div>
+      </div>
+      {mobileNav ? (
+        <nav aria-label="Menu" className="border-t border-[#12291a]/8 px-4 py-3 lg:hidden">
+          <div className="grid gap-1">
+            {[{ label: "Features", target: "features" }, { label: "Integrations", target: "connect" }, { label: "Made for", target: "about" }, { label: "Resources", target: "resources" }, { label: "Pricing", target: "pricing" }].map((it) => (
+              <button key={it.label} type="button" onClick={() => go(it.target)} className="min-h-11 rounded-xl px-3 text-left text-[15px] font-semibold text-[#12291a] hover:bg-[#12291a]/5">{it.label}</button>
+            ))}
+            <button type="button" onClick={onGetStarted} className="mt-1 min-h-11 rounded-full bg-[#a9dd8e] px-5 font-display text-[15px] font-bold text-[#14240c]">Get started for free</button>
+          </div>
+        </nav>
+      ) : null}
+    </header>
+  );
+}
+
+function LandingFooter({ onLogin, onGoSection, onPrivacy }: { onLogin: () => void; onGoSection: (id: string) => void; onPrivacy: () => void }) {
+  const footerCols: { title: string; links: { label: string; target: string }[] }[] = [
+    { title: "Product", links: [{ label: "Publish", target: "features" }, { label: "Create", target: "features" }, { label: "Community", target: "features" }, { label: "Insights", target: "features" }, { label: "AI Assistant", target: "ai-assistant" }, { label: "Pricing", target: "pricing" }] },
+    { title: "Channels", links: [{ label: "Instagram", target: "connect" }, { label: "Threads", target: "connect" }, { label: "LinkedIn", target: "connect" }, { label: "Facebook", target: "connect" }, { label: "YouTube", target: "connect" }, { label: "TikTok", target: "connect" }, { label: "X", target: "connect" }] },
+    { title: "Apps & integrations", links: [{ label: "Connect a channel", target: "connect" }, { label: "AI Assistant", target: "ai-assistant" }, { label: "Media library", target: "features" }] },
+    { title: "Made for", links: [{ label: "Creators", target: "about" }, { label: "Small brands", target: "about" }, { label: "Agencies", target: "about" }, { label: "Teams", target: "more" }] },
+    { title: "Resources & support", links: [{ label: "Guides & tips", target: "resources" }, { label: "Help & support", target: "support" }, { label: "Getting started", target: "resources" }] },
+    { title: "Company", links: [{ label: "About PostBoard", target: "about" }, { label: "Privacy Policy", target: "privacy" }, { label: "Log in", target: "signin" }, { label: "Get started", target: "signin" }] },
+  ];
+  const follow = (target: string) => {
+    if (target === "signin") onLogin();
+    else if (target === "privacy") onPrivacy();
+    else onGoSection(target);
+  };
+  return (
+    <footer className="bg-[#0e2417] text-[#c3d2c6]">
+      <div className="mx-auto max-w-7xl px-4 py-12 sm:px-6">
+        <div className="grid gap-10 lg:grid-cols-[1.2fr_repeat(6,1fr)]">
+          <div>
+            <PostBoardLogo dark />
+            <p className="mt-4 max-w-[220px] text-sm leading-relaxed text-[#93a897]">Your social media workspace — plan, create, publish and learn, all in one place.</p>
+            <div className="mt-5 flex gap-2" aria-label="PostBoard on social platforms">
+              {LANDING_PLATFORMS.map((p) => (
+                <button key={p.key} type="button" onClick={() => follow("connect")} aria-label={`${p.label} — see supported platforms`} className="rounded-xl bg-white/8 p-1.5 ring-1 ring-white/10 hover:bg-white/15">
+                  <BrandBadge k={p.key} size={26} />
+                </button>
+              ))}
+            </div>
+          </div>
+          {footerCols.map((col) => (
+            <nav key={col.title} aria-label={col.title}>
+              <h3 className="font-display text-sm font-black tracking-wide text-white">{col.title}</h3>
+              <ul className="mt-3 space-y-1">
+                {col.links.map((l) => (
+                  <li key={l.label}>
+                    <button type="button" onClick={() => follow(l.target)} className="min-h-8 rounded px-1 py-1 text-left text-sm text-[#c3d2c6] hover:text-white hover:underline">{l.label}</button>
+                  </li>
+                ))}
+              </ul>
+            </nav>
+          ))}
+        </div>
+        <div className="mt-10 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-6 text-[13px] text-[#93a897]">
+          <p>PostBoard · Unlimited channels and posts</p>
+          <p className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <button type="button" onClick={onPrivacy} className="rounded px-1 py-0.5 hover:text-white hover:underline">Privacy</button>
+            <span aria-hidden>·</span>
+            <span>Sign in with Google — no password stored.</span>
+          </p>
+        </div>
+      </div>
+    </footer>
+  );
+}
+
+function PrivacyPage({ onLogin, onGetStarted, onGoSection }: { onLogin: () => void; onGetStarted: () => void; onGoSection: (id: string) => void }) {
+  const toTop = () => window.scrollTo({ top: 0, behavior: "smooth" });
+  const sections: { title: string; body: ReactNode }[] = [
+    {
+      title: "Signing in is through Google only",
+      body: (
+        <p>
+          There is no PostBoard password. You sign in with your Google account, and Google itself checks who you are.
+          When you sign in, PostBoard receives only the parts of your Google profile it needs to create your account —
+          your name, your email address and your profile picture. PostBoard never sees or stores your Google password.
+        </p>
+      ),
+    },
+    {
+      title: "Your account is kept separate from everyone else's",
+      body: (
+        <p>
+          Everything you keep in PostBoard — your groups, channels, posts and library — is tied to your own Google
+          account. Each Google account's data is kept separate, and your data is never shared with other PostBoard
+          accounts.
+        </p>
+      ),
+    },
+    {
+      title: "Connected channels are used only for your posts",
+      body: (
+        <p>
+          When you connect a social channel to PostBoard, it is used only to publish the posts you create or schedule
+          for that channel. Nothing is posted to a channel unless you wrote it and chose to send or schedule it.
+        </p>
+      ),
+    },
+    {
+      title: "Scheduled posts are sent automatically",
+      body: (
+        <p>
+          If you schedule a post, PostBoard's publisher checks every 15 minutes and sends out the posts whose time
+          has come, to the channels you picked for them. That check is what makes scheduled posts go out on their own.
+        </p>
+      ),
+    },
+    {
+      title: "Media you upload",
+      body: (
+        <p>
+          Videos and images you upload are stored only so they can be attached to your posts and shown in your
+          library. They are not used for anything else.
+        </p>
+      ),
+    },
+    {
+      title: "You can delete your data",
+      body: (
+        <p>
+          You can delete your posts, library items and channels from inside PostBoard at any time. Deleting something
+          removes it from your account.
+        </p>
+      ),
+    },
+    {
+      title: "Questions",
+      body: (
+        <p>
+          If you have any questions about this policy or about your data, email{" "}
+          <a href="mailto:uzair.hasan035@gmail.com" className="font-semibold text-[#12291a] underline decoration-[#a9dd8e] decoration-[3px] underline-offset-4 hover:decoration-[#5c8a3c]">
+            uzair.hasan035@gmail.com
+          </a>
+          .
+        </p>
+      ),
+    },
+  ];
+  return (
+    <div className="min-h-screen bg-[#fdfaf1] font-display text-[#12291a] antialiased">
+      <LandingHeader onLogin={onLogin} onGetStarted={onGetStarted} onGoSection={onGoSection} onLogo={toTop} />
+      <main className="mx-auto w-full max-w-3xl px-4 py-12 sm:px-6 sm:py-16">
+        <h1 className="font-display text-4xl font-black tracking-tight sm:text-5xl">Privacy Policy</h1>
+        <p className="mt-3 text-sm text-[#7a8a7e]">Last updated: 1 December 2026</p>
+        <p className="mt-6 text-lg leading-relaxed text-[#33513d]">
+          PostBoard is a social media workspace: you connect your social channels, plan and create posts in one
+          place, and publish them right away or schedule them to go out later. This page explains, in plain words,
+          what information PostBoard holds about you and what it does with it.
+        </p>
+        <div className="mt-4">
+          {sections.map((s) => (
+            <section key={s.title} className="border-t border-[#12291a]/10 py-6">
+              <h2 className="font-display text-2xl font-black tracking-tight">{s.title}</h2>
+              <div className="mt-2.5 leading-relaxed text-[#4a5d50]">{s.body}</div>
+            </section>
+          ))}
+        </div>
+      </main>
+      <LandingFooter onLogin={onLogin} onGoSection={onGoSection} onPrivacy={toTop} />
+    </div>
+  );
+}
+
+function LoginScreen({ onSignedIn, onPrivacy }: { onSignedIn: (token: string, profile: Profile) => void; onPrivacy: () => void }) {
   const queryClient = useQueryClient();
   const cfg = useQuery({ queryKey: ["auth-config"], queryFn: () => api.getAuthConfig({}) });
   const clientId = cfg.data?.googleClientId ?? null;
@@ -1133,7 +1370,13 @@ function LoginScreen({ onSignedIn }: { onSignedIn: (token: string, profile: Prof
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [gisFailed, setGisFailed] = useState(false);
+  const [legalNote, setLegalNote] = useState<string | null>(null);
   const btnRef = useRef<HTMLDivElement>(null);
+
+  const legalNotes: Record<string, string> = {
+    Terms: "PostBoard is your own social media workspace. You sign in with Google, connect your own channels, and stay in control of everything you schedule and publish from it.",
+    Security: "Sign-in is verified by Google itself — PostBoard checks Google's signed ID token before opening your account, and each device gets its own session you can end by logging out.",
+  };
 
   const handleCredential = async (credential: string) => {
     setError("");
@@ -1255,6 +1498,25 @@ function LoginScreen({ onSignedIn }: { onSignedIn: (token: string, profile: Prof
           )}
         </div>
         <p className="mt-4 text-center text-xs text-zinc-600">PostBoard · Unlimited channels and posts</p>
+        <nav aria-label="Legal" className="mt-3 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-[13px] text-zinc-500">
+          {(["Terms of Service", "Privacy Policy", "Security"] as const).map((label, i) => (
+            <span key={label} className="inline-flex items-center gap-2">
+              {i > 0 ? <span aria-hidden>·</span> : null}
+              {label === "Privacy Policy" ? (
+                <a href="/privacy" onClick={(e) => { e.preventDefault(); onPrivacy(); }} className="rounded px-1 py-0.5 hover:text-zinc-200">
+                  {label}
+                </a>
+              ) : (
+                <button type="button" onClick={() => setLegalNote(legalNote === label ? null : label)} aria-expanded={legalNote === label} className="rounded px-1 py-0.5 hover:text-zinc-200">
+                  {label}
+                </button>
+              )}
+            </span>
+          ))}
+        </nav>
+        {legalNote ? (
+          <p className="mx-auto mt-2 max-w-[380px] text-center text-[13px] leading-relaxed text-zinc-400">{legalNotes[legalNote === "Terms of Service" ? "Terms" : "Security"]}</p>
+        ) : null}
       </div>
     </div>
   );
@@ -2857,6 +3119,21 @@ export function App() {
     }
   });
   const [sessionToken, setSessionToken] = useState<string | null>(() => readSessionToken());
+  const [route, setRoute] = useState<"app" | "privacy">(() => (window.location.pathname === "/privacy" ? "privacy" : "app"));
+  useEffect(() => {
+    const onPop = () => setRoute(window.location.pathname === "/privacy" ? "privacy" : "app");
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+  const goRoute = (r: "app" | "privacy") => {
+    setRoute(r);
+    try {
+      window.history.pushState(null, "", r === "privacy" ? "/privacy" : "/");
+    } catch {
+      // history unavailable — the route state still changes
+    }
+    window.scrollTo({ top: 0 });
+  };
   const [profileOverride, setProfileOverride] = useState<Profile | null>(null);
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   useEffect(() => {
@@ -3563,9 +3840,20 @@ export function App() {
     setView(v);
   };
 
+  if (route === "privacy") {
+    return (
+      <PrivacyPage
+        onLogin={() => goRoute("app")}
+        onGetStarted={() => goRoute("app")}
+        onGoSection={() => goRoute("app")}
+      />
+    );
+  }
+
   if (!sessionToken || data?.needsAuth) {
     return (
       <LoginScreen
+        onPrivacy={() => goRoute("privacy")}
         onSignedIn={(tok, prof) => {
           setSessionToken(tok);
           setProfileOverride(prof);
