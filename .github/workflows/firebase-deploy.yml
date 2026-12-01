@@ -50,35 +50,6 @@ jobs:
             if [ -n "$OPENAI_MODEL" ]; then echo "OPENAI_MODEL=$OPENAI_MODEL"; fi
           } > functions/.env.postboard-e3752
 
-      - name: Validate stored key fingerprints (temporary diagnostic)
-        env:
-          FIREBASE_PRIVATE_KEY: ${{ secrets.FIREBASE_PRIVATE_KEY }}
-          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-        run: |
-          python3 - <<'PYEOF'
-          import hashlib, json, os
-          def h(s):
-              return hashlib.sha256(s.encode()).hexdigest()[:12]
-          def norm(s):
-              return s.replace('\\n', chr(10)).replace(chr(13), '')
-          pk = norm(os.environ.get('FIREBASE_PRIVATE_KEY', ''))
-          lines = pk.split(chr(10))
-          print('PK_LINES=' + str(len(lines)))
-          for i, l in enumerate(lines):
-              print(f'PK_LINE_{i} len={len(l)} sha={h(l)}')
-          print('PK_WHOLE_SHA=' + h(pk))
-          try:
-              sa = json.loads(os.environ.get('FIREBASE_SERVICE_ACCOUNT', '{}'))
-              sak = norm(sa.get('private_key', ''))
-              sl = sak.split(chr(10))
-              print('SA_LINES=' + str(len(sl)))
-              for i, l in enumerate(sl):
-                  print(f'SA_LINE_{i} len={len(l)} sha={h(l)}')
-              print('SA_WHOLE_SHA=' + h(sak))
-          except Exception as e:
-              print('SA_JSON_PARSE_ERROR=' + str(e))
-          PYEOF
-
       - name: Deploy Hosting
         uses: FirebaseExtended/action-hosting-deploy@v0
         with:
