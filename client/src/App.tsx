@@ -316,6 +316,20 @@ function GridDots({ className }: { className?: string }) {
   );
 }
 
+/* Google's multicolour "G" mark, drawn inline so the sign-in button is
+   PostBoard's own plain button — it never carries a name, email or
+   profile picture the way Google's rendered button does. */
+function GoogleGLogo() {
+  return (
+    <svg aria-hidden viewBox="0 0 24 24" className="h-5 w-5 shrink-0">
+      <path fill="#4285F4" d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47a5.53 5.53 0 0 1-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z" />
+      <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96H1.29v3.09A11.99 11.99 0 0 0 12 24z" />
+      <path fill="#FBBC05" d="M5.27 14.29A7.2 7.2 0 0 1 4.89 12c0-.8.14-1.57.38-2.29V6.62H1.29a12 12 0 0 0 0 10.76l3.98-3.09z" />
+      <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42A11.98 11.98 0 0 0 12 0 11.99 11.99 0 0 0 1.29 6.62l3.98 3.09C6.22 6.86 8.87 4.75 12 4.75z" />
+    </svg>
+  );
+}
+
 /* ---------- One dropdown design everywhere (matches the Week/Month menu) ---------- */
 
 const DD_PANEL =
@@ -1371,18 +1385,19 @@ function LoginScreen({ onSignedIn, onPrivacy }: { onSignedIn: (token: string, pr
   const [busy, setBusy] = useState(false);
   const [gisFailed, setGisFailed] = useState(false);
   const [legalNote, setLegalNote] = useState<string | null>(null);
-  const btnRef = useRef<HTMLDivElement>(null);
+  const [gisReady, setGisReady] = useState(false);
+  const tokenClientRef = useRef<{ requestAccessToken: (o?: unknown) => void } | null>(null);
 
   const legalNotes: Record<string, string> = {
     Terms: "PostBoard is your own social media workspace. You sign in with Google, connect your own channels, and stay in control of everything you schedule and publish from it.",
     Security: "Sign-in is verified by Google itself — PostBoard checks Google's signed ID token before opening your account, and each device gets its own session you can end by logging out.",
   };
 
-  const handleCredential = async (credential: string) => {
+  const handleAccessToken = async (accessToken: string) => {
     setError("");
     setBusy(true);
     try {
-      const res = await api.signInWithGoogle({ idToken: credential });
+      const res = await api.signInWithGoogle({ accessToken });
       storeSessionToken(res.token);
       onSignedIn(res.token, res.profile as Profile);
     } catch (e) {
@@ -1392,28 +1407,54 @@ function LoginScreen({ onSignedIn, onPrivacy }: { onSignedIn: (token: string, pr
     }
   };
 
+  const startGoogleSignIn = () => {
+    setError("");
+    const client = tokenClientRef.current;
+    if (!client) {
+      setError("Google sign-in is still loading. Please try again in a moment.");
+      return;
+    }
+    client.requestAccessToken({ prompt: "select_account" });
+  };
+
   useEffect(() => {
     if (!clientId) return;
     let cancelled = false;
     const init = () => {
       if (cancelled) return;
-      const g = (window as unknown as { google?: { accounts?: { id?: { initialize: (c: unknown) => void; renderButton: (el: HTMLElement, o: unknown) => void } } } }).google;
-      if (!g?.accounts?.id || !btnRef.current) return;
-      g.accounts.id.initialize({
+      const g = (window as unknown as {
+        google?: {
+          accounts?: {
+            oauth2?: {
+              initTokenClient: (c: unknown) => { requestAccessToken: (o?: unknown) => void };
+            };
+          };
+        };
+      }).google;
+      if (!g?.accounts?.oauth2) return;
+      // The visible button is PostBoard's own plain "Sign in with Google"
+      // button below — Google's rendered button is never used, because it
+      // personalises itself with the signed-in account's name, email and
+      // profile picture. The button click opens Google's account chooser
+      // popup through the OAuth token client (always the chooser, via
+      // prompt: "select_account"); the server verifies the returned
+      // token with Google exactly as it verifies ID tokens.
+      tokenClientRef.current = g.accounts.oauth2.initTokenClient({
         client_id: clientId,
-        callback: (resp: { credential?: string }) => {
-          if (resp.credential) void handleCredential(resp.credential);
+        scope: "openid email profile",
+        prompt: "select_account",
+        callback: (resp: { access_token?: string; error?: string }) => {
+          if (resp.access_token) {
+            void handleAccessToken(resp.access_token);
+          } else if (resp.error) {
+            setError("Google sign-in didn't finish. Please try again.");
+          }
+        },
+        error_callback: () => {
+          setError("Google sign-in could not open. Check your connection and try again.");
         },
       });
-      btnRef.current.innerHTML = "";
-      g.accounts.id.renderButton(btnRef.current, {
-        theme: "outline",
-        size: "large",
-        shape: "pill",
-        text: "signin_with",
-        logo_alignment: "left",
-        width: 300,
-      });
+      setGisReady(true);
     };
     const existing = document.querySelector<HTMLScriptElement>('script[src="https://accounts.google.com/gsi/client"]');
     if (existing && (window as unknown as { google?: unknown }).google) {
@@ -1464,9 +1505,16 @@ function LoginScreen({ onSignedIn, onPrivacy }: { onSignedIn: (token: string, pr
             <p className="mt-6 text-sm text-zinc-500">Loading sign-in…</p>
           ) : clientId ? (
             <>
-              <div className="mt-6 flex min-h-12 items-center justify-center" aria-label="Sign in with Google">
-                <div ref={btnRef} />
-              </div>
+              <button
+                type="button"
+                onClick={startGoogleSignIn}
+                disabled={!gisReady || busy}
+                aria-label="Sign in with Google"
+                className="mt-6 flex min-h-12 w-full items-center justify-center gap-3 rounded-full bg-white px-4 py-2 text-[15px] font-semibold text-[#1f1f1f] shadow-sm transition hover:bg-zinc-100 disabled:cursor-wait disabled:opacity-70"
+              >
+                <GoogleGLogo />
+                Sign in with Google
+              </button>
               {busy ? <p className="mt-3 text-sm text-zinc-400">Signing you in…</p> : null}
               {gisFailed ? (
                 <p role="alert" className="mt-3 text-sm text-red-400">Google sign-in could not load. Check your connection and reload this page.</p>

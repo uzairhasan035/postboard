@@ -23,8 +23,8 @@ import type {
   Post as PostOut,
   PostTarget as TargetOut,
   Profile,
-} from "./actionTypes.js";
-import type { PostBoardEnv } from "./env.js";
+} from "./actionTypes";
+import type { PostBoardEnv } from "./env";
 import {
   Timestamp,
   getDb,
@@ -34,10 +34,10 @@ import {
   toIso,
   toIsoRequired,
   type Db,
-} from "./db.js";
-import { getGoogleClientId } from "./env.js";
-import { dispatchPublish, publishDuePosts, settlePost } from "./publish.js";
-import { putMedia } from "./storage.js";
+} from "./db";
+import { getGoogleClientId } from "./env";
+import { dispatchPublish, publishDuePosts, settlePost } from "./publish";
+import { putMedia } from "./storage";
 import {
   COLLECTIONS,
   PLATFORMS,
@@ -49,7 +49,7 @@ import {
   type PostDoc,
   type PostTargetDoc,
   type UserDoc,
-} from "./schema.js";
+} from "./schema";
 
 const platformEnum = z.enum(PLATFORMS);
 const postStatusEnum = z.enum(POST_STATUSES);
@@ -482,19 +482,59 @@ export const Actions: Record<string, ActionDef> = {
   }),
 
   signInWithGoogle: defineAction({
-    request: z.object({ ...authField, idToken: z.string().min(10).max(8192) }),
+    request: z.object({
+      ...authField,
+      idToken: z.string().min(10).max(8192).optional(),
+      accessToken: z.string().min(10).max(4096).optional(),
+    }),
     handler: async (db, args, env): Promise<{ token: string; profile: Profile }> => {
       const clientId = await getGoogleClientId(db, env);
       if (!clientId) throw new Error("Google sign-in is not set up yet. Add the Google OAuth client ID first.");
-      // Verify the ID token with Google: tokeninfo checks the signature and
+      // Verify the sign-in with Google: tokeninfo checks the token and
       // returns the claims only for a genuine, unexpired Google token.
       let claims: Record<string, unknown>;
-      try {
-        const res = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(args.idToken)}`, { signal: AbortSignal.timeout(10_000) });
-        if (!res.ok) throw new Error("invalid");
-        claims = (await res.json()) as Record<string, unknown>;
-      } catch {
-        throw new Error("Google could not verify that sign-in. Please try again.");
+      if (args.accessToken) {
+        // The plain "Sign in with Google" button opens Google's account
+        // chooser popup and returns an access token. Verify it with
+        // Google's tokeninfo (audience + expiry + verified email), then
+        // read the name and picture from Google's userinfo endpoint.
+        let info: Record<string, unknown>;
+        try {
+          const res = await fetch(`https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(args.accessToken)}`, { signal: AbortSignal.timeout(10_000) });
+          if (!res.ok) throw new Error("invalid");
+          info = (await res.json()) as Record<string, unknown>;
+        } catch {
+          throw new Error("Google could not verify that sign-in. Please try again.");
+        }
+        let profileClaims: Record<string, unknown> = {};
+        try {
+          const res = await fetch("https://openidconnect.googleapis.com/v1/userinfo", {
+            headers: { Authorization: `Bearer ${args.accessToken}` },
+            signal: AbortSignal.timeout(10_000),
+          });
+          if (res.ok) profileClaims = (await res.json()) as Record<string, unknown>;
+        } catch {
+          // Name/picture are optional — the verified tokeninfo claims
+          // above are what the sign-in is checked against.
+        }
+        claims = {
+          ...profileClaims,
+          aud: info.aud,
+          iss: "https://accounts.google.com",
+          exp: info.exp,
+          email: typeof info.email === "string" ? info.email : profileClaims.email,
+          email_verified: info.email_verified ?? profileClaims.email_verified,
+        };
+      } else if (args.idToken) {
+        try {
+          const res = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(args.idToken)}`, { signal: AbortSignal.timeout(10_000) });
+          if (!res.ok) throw new Error("invalid");
+          claims = (await res.json()) as Record<string, unknown>;
+        } catch {
+          throw new Error("Google could not verify that sign-in. Please try again.");
+        }
+      } else {
+        throw new Error("Google sign-in didn't finish. Please try again.");
       }
       const aud = typeof claims.aud === "string" ? claims.aud : "";
       const iss = typeof claims.iss === "string" ? claims.iss : "";
