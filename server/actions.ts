@@ -157,6 +157,7 @@ function serPost(r: PostDoc, targets: PostTargetDoc[]): PostOut {
     id: r.id,
     title: r.title,
     content: r.content,
+    platformCaptions: r.platformCaptions ?? "",
     hashtags: r.hashtags,
     mediaUrl: r.mediaUrl,
     mediaBlobUrl: blobUrl(r.mediaBlobKey),
@@ -1048,6 +1049,7 @@ export const Actions: Record<string, ActionDef> = {
     request: z.object({ ...authField,
       title: z.string().trim().max(300).default(""),
       content: z.string().trim().min(1).max(10000),
+      platformCaptions: z.string().max(20000).default(""),
       hashtags: z.string().trim().max(2000).default(""),
       mediaUrl: z.string().max(2000).default(""),
       mediaBlobKey: z.string().max(300).nullable().default(null),
@@ -1092,6 +1094,7 @@ export const Actions: Record<string, ActionDef> = {
         userId: user.id,
         title: args.title,
         content: args.content,
+        platformCaptions: args.platformCaptions,
         hashtags: args.hashtags,
         mediaUrl: args.mediaUrl,
         mediaBlobKey: args.mediaBlobKey,
@@ -1140,6 +1143,7 @@ export const Actions: Record<string, ActionDef> = {
       id: z.number().int(),
       title: z.string().trim().max(300).default(""),
       content: z.string().trim().min(1).max(10000),
+      platformCaptions: z.string().max(20000).default(""),
       hashtags: z.string().trim().max(2000).default(""),
       mediaUrl: z.string().max(2000).default(""),
       mediaBlobKey: z.string().max(300).nullable().default(null),
@@ -1182,6 +1186,7 @@ export const Actions: Record<string, ActionDef> = {
         .update({
           title: args.title,
           content: args.content,
+          platformCaptions: args.platformCaptions,
           hashtags: args.hashtags,
           mediaUrl: args.mediaUrl,
           mediaBlobKey: args.mediaBlobKey,
@@ -1337,6 +1342,29 @@ export const Actions: Record<string, ActionDef> = {
     },
   }),
 
+  deleteAccount: defineAction({
+    request: z.object({ ...authField }),
+    handler: async (db, args): Promise<Ok> => {
+      const user = await requireUser(db, args.sessionToken);
+      const userPosts = await loadPosts(db, user.id);
+      for (const p of userPosts) {
+        const targets = await targetsOfPost(db, p.id);
+        for (const t of targets) {
+          await db.collection(COLLECTIONS.postTargets).doc(String(t.id)).delete();
+        }
+        await db.collection(COLLECTIONS.posts).doc(String(p.id)).delete();
+      }
+      for (const coll of [COLLECTIONS.channels, COLLECTIONS.groups, COLLECTIONS.libraryItems] as const) {
+        const snap = await db.collection(coll).where("userId", "==", user.id).get();
+        for (const d of snap.docs) await d.ref.delete();
+      }
+      const sessSnap = await db.collection(COLLECTIONS.sessions).where("userId", "==", user.id).get();
+      for (const d of sessSnap.docs) await d.ref.delete();
+      await db.collection(COLLECTIONS.users).doc(String(user.id)).delete();
+      return okResponse;
+    },
+  }),
+
   suggestCaption: defineAction({
     request: z.object({ ...authField,
       title: z.string().trim().max(300).default(""),
@@ -1352,7 +1380,7 @@ export const Actions: Record<string, ActionDef> = {
       const apiKey = env.OPENAI_API_KEY;
       if (!apiKey) {
         throw new Error(
-          "The AI Assistant needs an AI key in this standalone copy — add OPENAI_API_KEY in the Vercel project's environment variables to switch it on.",
+          "The AI Assistant isn't available right now, so no caption was generated — your text hasn't changed. You can keep writing it yourself, or try the AI Assistant again in a moment.",
         );
       }
       const prompt = [

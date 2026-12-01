@@ -4,7 +4,7 @@ import { fileToBase64 } from "./lib/fileToBase64";
 import { api, readSessionToken, storeSessionToken, type ApiResponse } from "./api";
 import type { Actions } from "./lib/actionTypes";
 
-const FIELDS = { setGoogleClientId: { clientId: { maxLength: 200 } } } as const;
+const FIELDS = { setGoogleClientId: { clientId: { maxLength: 200 } }, createGroup: { name: { maxLength: 120 } }, renameGroup: { name: { maxLength: 120 } } } as const;
 import leonidaLogo from "./assets/leonida-nights-logo.png";
 import whwLogo from "./assets/what-happens-when-logo.png";
 
@@ -136,6 +136,14 @@ function ChannelAvatar({ channel, size = 40, badge = true }: { channel: Channel;
       ) : null}
     </span>
   );
+}
+
+export function connectedCountText(connected: number, total: number): string {
+  const c = `${connected} ${connected === 1 ? "channel" : "channels"} connected`;
+  return total > 0 ? `${c} of ${total} total` : c;
+}
+export function channelConnectedLabel(n: number): string {
+  return `${n} ${n === 1 ? "channel connected" : "channels connected"}`;
 }
 
 const PLATFORM_ORDER: Platform[] = [
@@ -2090,6 +2098,8 @@ function ApiView() {
   });
   const [revealed, setRevealed] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [scopes, setScopes] = useState<Record<string, boolean>>(() => loadLocal<Record<string, boolean>>("postboard-api-scopes", { read: true, create: true, channels: false }));
+  const [keyCreated] = useState<string | null>(() => { try { return window.localStorage.getItem("postboard-api-key-created"); } catch { return null; } });
   const save = (key: string | null) => {
     setApiKey(key);
     try {
@@ -2105,6 +2115,7 @@ function ApiView() {
         "abcdefghijklmnopqrstuvwxyz0123456789".charAt(Math.floor(Math.random() * 36)),
       ).join("");
     save(`pb_live_${rand(24)}`);
+    try { window.localStorage.setItem("postboard-api-key-created", new Date().toISOString()); } catch { /* storage unavailable */ }
     setRevealed(true);
     setCopied(false);
   };
@@ -2126,6 +2137,19 @@ function ApiView() {
             <p className="mt-4 break-all rounded-lg border border-[#3a3a3a] bg-[#141414] px-3 py-2.5 font-mono text-sm text-zinc-100">
               {revealed ? apiKey : `${apiKey.slice(0, 10)}••••••••••••••••••`}
             </p>
+            {keyCreated ? <p className="mt-2 text-xs text-zinc-500">Created {new Date(keyCreated).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })} · PostBoard doesn&apos;t meter this key — usage is whatever your own scripts make of it.</p> : null}
+            <div className="mt-4">
+              <p className="text-sm font-semibold text-zinc-100">Scopes</p>
+              <p className="mt-0.5 text-xs text-zinc-500">What this key is allowed to do. Saved on this device.</p>
+              <div className="mt-2 space-y-1.5">
+                {([["read", "Read posts & queue", "List posts, drafts and the queue"], ["create", "Create & schedule posts", "Create drafts, queue and schedule posts"], ["channels", "Manage channels", "Connect, disconnect and regroup channels"]] as [string, string, string][]).map(([key, label, desc]) => (
+                  <label key={key} className="flex items-center gap-2.5 text-sm text-zinc-200">
+                    <input type="checkbox" checked={!!scopes[key]} onChange={(e) => { const next = { ...scopes, [key]: e.target.checked }; setScopes(next); saveLocal("postboard-api-scopes", next); }} className="h-4 w-4 accent-[#a9dd8e]" />
+                    <span><strong className="font-semibold">{label}</strong> <span className="text-zinc-500">— {desc}</span></span>
+                  </label>
+                ))}
+              </div>
+            </div>
             <span className="mt-3 flex flex-wrap gap-2">
               <button
                 type="button"
@@ -2176,6 +2200,21 @@ function ApiView() {
           </button>
         )}
       </div>
+      <div className={ORG_CARD}>
+        <h3 className="font-display text-sm font-bold text-zinc-100">Using your key</h3>
+        <p className="mt-1.5 text-sm leading-relaxed text-zinc-400">
+          Send the key as a bearer token with each request to this dashboard&apos;s actions endpoint. Keep it secret — anyone with the key can act with the scopes above until you revoke it.
+        </p>
+        <pre className="mt-3 overflow-x-auto rounded-lg bg-[#141414] px-3 py-2.5 font-mono text-xs leading-relaxed text-zinc-200">{`POST /actions
+Authorization: Bearer pb_live_…
+Content-Type: application/json
+
+{ "action": "createPost", "args": {
+  "title": "Launch day",
+  "content": "Caption text…",
+  "channelIds": [1], "mode": "queue" } }`}</pre>
+        <p className="mt-2 text-xs leading-relaxed text-zinc-500">Actions include <span className="font-mono">listPosts</span> (read scope), <span className="font-mono">createPost</span> / <span className="font-mono">updatePost</span> (create scope) and <span className="font-mono">setChannelConnected</span> (channels scope). Revoking the key above stops it working immediately.</p>
+      </div>
     </section>
   );
 }
@@ -2183,10 +2222,22 @@ function ApiView() {
 function AppsView({
   channels,
   onGo,
+  onViewCalendar,
 }: {
   channels: Channel[];
   onGo: (view: View) => void;
+  onViewCalendar?: (ch: Channel) => void;
 }) {
+  const queryClient = useQueryClient();
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const connectMut = useMutation({
+    mutationFn: api.setChannelConnected,
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["dashboard"] }),
+  });
+  const verifyMut = useMutation({
+    mutationFn: api.requestChannelConnection,
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["dashboard"] }),
+  });
   return (
     <section aria-label="Apps and Integrations" className="space-y-4">
       <div className={ORG_CARD}>
@@ -2199,7 +2250,6 @@ function AppsView({
           {PLATFORM_ORDER.map((p) => {
             const meta = PLATFORM_META[p];
             const mine = channels.filter((c) => c.platform === p);
-            const connected = mine.some((c) => c.connected);
             return (
               <li key={p} className="flex flex-wrap items-center gap-3 py-3">
                 <BrandBadge k={p} size={36} />
@@ -2208,16 +2258,47 @@ function AppsView({
                   <span className="block text-xs text-zinc-500">
                     {mine.length === 0
                       ? "No channel yet"
-                      : `${mine.length} ${mine.length === 1 ? "channel" : "channels"} · ${connected ? "Connected" : "Needs connection"}`}
+                      : `${mine.filter((c) => c.connected).length} of ${mine.length} ${mine.length === 1 ? "channel" : "channels"} connected${mine.some((c) => !c.connected) ? ` · ${mine.filter((c) => !c.connected).length} needs connection` : ""}`}
                   </span>
                 </span>
-                <button
-                  type="button"
-                  onClick={() => onGo("channels")}
-                  className="min-h-9 rounded-lg border border-[#3a3a3a] px-3.5 text-sm font-semibold text-zinc-100 hover:bg-white/5"
-                >
-                  {mine.length === 0 ? "Connect" : "Manage"}
-                </button>
+                {mine.length === 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => onGo("channels")}
+                    className="min-h-9 rounded-lg border border-[#3a3a3a] px-3.5 text-sm font-semibold text-zinc-100 hover:bg-white/5"
+                  >
+                    Connect
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setExpanded(expanded === p ? null : p)}
+                    aria-expanded={expanded === p}
+                    className="min-h-9 rounded-lg border border-[#3a3a3a] px-3.5 text-sm font-semibold text-zinc-100 hover:bg-white/5"
+                  >
+                    {expanded === p ? "Close" : "Manage"}
+                  </button>
+                )}
+                {expanded === p && mine.length > 0 ? (
+                  <div className="w-full rounded-lg bg-[#161616] px-3 py-1">
+                    <ul className="divide-y divide-[#2b2b2b]">
+                      {mine.map((ch) => (
+                        <li key={ch.id} className="flex flex-wrap items-center gap-2 py-2.5">
+                          <ChannelAvatar channel={ch} size={30} />
+                          <span className="min-w-0 flex-1 text-sm text-zinc-100">{ch.displayName || ch.handle} <span className={ch.connected ? "text-[#a9dd8e]" : "text-[#e8a13a]"}>· {ch.connected ? "Connected" : "Not connected"}</span></span>
+                          {onViewCalendar ? (
+                            <button type="button" onClick={() => onViewCalendar(ch)} className="min-h-8 rounded-md border border-[#3a3a3a] px-2.5 text-xs font-semibold text-zinc-100">View calendar</button>
+                          ) : null}
+                          {ch.connected ? (
+                            <button type="button" onClick={() => connectMut.mutate({ id: ch.id, connected: false })} className="min-h-8 rounded-md px-2.5 text-xs font-semibold text-red-300">Disconnect</button>
+                          ) : (
+                            <button type="button" disabled={verifyMut.isPending} onClick={() => verifyMut.mutate({ id: ch.id })} className="min-h-8 rounded-md bg-[#a9dd8e] px-2.5 text-xs font-bold text-[#14240c] disabled:opacity-50">Connect</button>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
               </li>
             );
           })}
@@ -2263,6 +2344,11 @@ function BetaView({
             />
           </button>
         </div>
+        <ul className="mt-3 space-y-1.5 text-sm text-zinc-300">
+          <li>· Publish Board View — a board layout for the queue</li>
+          <li>· Recurring Posts — repeat a post on a rhythm</li>
+          <li>· Experimental composer tools — early AI and layout experiments</li>
+        </ul>
         <p className="mt-3 text-sm text-zinc-300">
           Beta features are currently{" "}
           <strong className={betaOn ? "text-[#a9dd8e]" : "text-zinc-100"}>
@@ -2336,7 +2422,7 @@ const CONNECT_SUPPORTED: Partial<Record<string, Platform>> = {
   youtube: "youtube", tiktok: "tiktok", x: "x",
 };
 
-function ConnectChannelModal({ channelCount, onClose, initialKey }: { channelCount: number; onClose: () => void; initialKey?: string | null }) {
+function ConnectChannelModal({ channelCount, connectedCount, onClose, initialKey }: { channelCount: number; connectedCount: number; onClose: () => void; initialKey?: string | null }) {
   const queryClient = useQueryClient();
   const [connectTile, setConnectTile] = useState<(typeof CONNECT_TILES)[number] | null>(() => CONNECT_TILES.find((t) => t.key === initialKey) ?? null);
   const [connectName, setConnectName] = useState("");
@@ -2383,7 +2469,7 @@ function ConnectChannelModal({ channelCount, onClose, initialKey }: { channelCou
                   <span className="text-sm font-medium text-zinc-200">Account / channel name</span>
                   <input value={connectName} onChange={(e) => setConnectName(e.target.value)} maxLength={120} placeholder="e.g. Leonida Nights" aria-label="Account name for the new channel" className="mt-1.5 w-full rounded-lg border border-[#3a3a3a] bg-[#141414] px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-[#a9dd8e] focus:outline-none" />
                 </label>
-                <p className="mt-2 text-sm text-zinc-400">The channel is added as Not connected — refresh it from the Channels page once the account is signed in through Muse.</p>
+                <p className="mt-2 text-sm text-zinc-400">The channel is added as Not connected — connect it from the Channels page once the account is signed in on the platform.</p>
                 {connectError ? <p role="alert" className="mt-2 text-sm font-medium text-red-400">{connectError}</p> : null}
                 <button type="submit" disabled={addMut.isPending} className="mt-4 min-h-10 rounded-lg bg-[#a9dd8e] px-4 text-sm font-bold text-[#14240c] disabled:opacity-50">Add {connectTile.name} channel</button>
               </form>
@@ -2398,7 +2484,7 @@ function ConnectChannelModal({ channelCount, onClose, initialKey }: { channelCou
             <div className="flex items-start gap-3">
               <div>
                 <h2 className="font-display text-xl font-bold text-zinc-100">Connect a New Channel</h2>
-                <p className="mt-1 text-sm text-zinc-400">{channelCount} channels connected · Unlimited channels</p>
+                <p className="mt-1 text-sm text-zinc-400">{connectedCountText(connectedCount, channelCount)} · Unlimited channels</p>
               </div>
               <button type="button" onClick={onClose} aria-label="Close" className="ml-auto flex h-9 w-9 items-center justify-center rounded-lg text-zinc-300 hover:bg-white/5">✕</button>
             </div>
@@ -2445,8 +2531,8 @@ function saveLocal(key: string, value: unknown) {
   try { window.localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage unavailable */ }
 }
 
-function CreateView({ onUseTemplate, onNewPost }: { onUseTemplate: (text: string) => void; onNewPost: () => void }) {
-  const [tab, setTab] = useState<"ideas" | "templates" | "feeds">("ideas");
+function CreateView({ onUseTemplate, onNewPost, initialTab }: { onUseTemplate: (text: string) => void; onNewPost: () => void; initialTab?: "ideas" | "templates" | "feeds" }) {
+  const [tab, setTab] = useState<"ideas" | "templates" | "feeds">(initialTab ?? "ideas");
   const [ideas, setIdeas] = useState<Idea[]>(() => loadLocal<Idea[]>("postboard-ideas", []));
   const [groups, setGroups] = useState<string[]>(() => loadLocal<string[]>("postboard-idea-groups", IDEA_GROUPS_DEFAULT));
   const [boardMode, setBoardMode] = useState<"board" | "gallery">("board");
@@ -2631,17 +2717,19 @@ function CreateView({ onUseTemplate, onNewPost }: { onUseTemplate: (text: string
 
 /* ---------- Community (Buffer audit item 6) ---------- */
 
-function CommunityView({ posts, channels, onGoChannels }: { posts: Post[]; channels: Channel[]; onGoChannels: () => void }) {
+function CommunityView({ posts, channels, onGoChannels, focusChannelId, onRefresh }: { posts: Post[]; channels: Channel[]; onGoChannels: () => void; focusChannelId?: number | null; onRefresh?: () => void }) {
   const [mode, setMode] = useState<"post" | "list">("post");
   const [tab, setTab] = useState<"comments" | "mentions">("comments");
-  const [channelSel, setChannelSel] = useState("");
+  const [channelSel, setChannelSel] = useState(focusChannelId ? String(focusChannelId) : "");
+  const [search, setSearch] = useState("");
+  const [refreshedAt, setRefreshedAt] = useState("");
   const [statusSel, setStatusSel] = useState("all");
   const [sortSel, setSortSel] = useState("newest");
   const [selectedPostId, setSelectedPostId] = useState<number | null>(null);
   const [replyText, setReplyText] = useState("");
   const [savedReplies] = useState<string[]>(() => loadLocal<string[]>("postboard-saved-replies", []));
   const published = posts.filter((p) => p.status === "published" || p.status === "partial");
-  const visible = published.filter((p) => !channelSel || p.targets.some((t) => t.channelId === Number(channelSel)));
+  const visible = published.filter((p) => (!channelSel || p.targets.some((t) => t.channelId === Number(channelSel))) && (!search.trim() || `${p.title} ${p.content}`.toLowerCase().includes(search.trim().toLowerCase())));
   const selected = visible.find((p) => p.id === selectedPostId) ?? visible[0] ?? null;
   const needsRefresh = channels.some((c) => !c.connected);
   return (
@@ -2651,17 +2739,24 @@ function CommunityView({ posts, channels, onGoChannels }: { posts: Post[]; chann
         <span className="flex items-center gap-2 text-sm text-zinc-300">
           Comment score <strong className="text-zinc-100">0</strong>
           <span aria-hidden className="h-2 w-28 overflow-hidden rounded-full bg-[#2b2b2b]"><span className="block h-full w-0 bg-[#a9dd8e]" /></span>
-          <span className="text-zinc-500">Same as last week</span>
+          <span className="text-zinc-500">Share of comments you&apos;ve replied to</span>
         </span>
-        <span className="ml-auto flex rounded-lg border border-[#2e2e2e] bg-[#1a1a1a] p-0.5" role="group" aria-label="Community layout">
-          <button type="button" onClick={() => setMode("post")} aria-pressed={mode === "post"} className={`min-h-8 rounded-md px-3 text-sm font-semibold ${mode === "post" ? "bg-[#2e4423] text-[#c9ecb2]" : "text-zinc-400"}`}>By post</button>
-          <button type="button" onClick={() => setMode("list")} aria-pressed={mode === "list"} className={`min-h-8 rounded-md px-3 text-sm font-semibold ${mode === "list" ? "bg-[#2e4423] text-[#c9ecb2]" : "text-zinc-400"}`}>List</button>
-        </span>
+        {published.length > 0 ? (
+          <span className="ml-auto flex rounded-lg border border-[#2e2e2e] bg-[#1a1a1a] p-0.5" role="group" aria-label="Community layout">
+            <button type="button" onClick={() => setMode("post")} aria-pressed={mode === "post"} className={`min-h-8 rounded-md px-3 text-sm font-semibold ${mode === "post" ? "bg-[#2e4423] text-[#c9ecb2]" : "text-zinc-400"}`}>By post</button>
+            <button type="button" onClick={() => setMode("list")} aria-pressed={mode === "list"} className={`min-h-8 rounded-md px-3 text-sm font-semibold ${mode === "list" ? "bg-[#2e4423] text-[#c9ecb2]" : "text-zinc-400"}`}>List</button>
+          </span>
+        ) : (
+          <span className="ml-auto text-xs text-zinc-500">By post / List layouts appear once comments arrive.</span>
+        )}
       </div>
       {needsRefresh ? (
         <div className="mt-4 flex flex-wrap items-center gap-3 rounded-xl bg-[#3a2320] px-4 py-3 text-sm text-[#f3d9d2]">
-          <p>We&apos;re having trouble connecting to some of your channels — comments from those channels can&apos;t load yet.</p>
-          <button type="button" onClick={onGoChannels} className="ml-auto min-h-9 rounded-md bg-white/15 px-3.5 font-semibold text-white hover:bg-white/25">Refresh Channels</button>
+          <p>Some channels aren&apos;t connected, so their comments can&apos;t load yet. Refresh re-checks your channels and reloads this inbox.{refreshedAt ? ` Last refreshed ${refreshedAt}.` : ""}</p>
+          <span className="ml-auto flex gap-2">
+            <button type="button" onClick={() => { onRefresh?.(); setRefreshedAt(new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Karachi", hour: "numeric", minute: "2-digit" }).format(new Date())); }} className="min-h-9 rounded-md bg-white/15 px-3.5 font-semibold text-white hover:bg-white/25">Refresh Channels</button>
+            <button type="button" onClick={onGoChannels} className="min-h-9 rounded-md px-3 font-semibold text-white/85 hover:bg-white/10">Open Channels</button>
+          </span>
         </div>
       ) : null}
       <div role="tablist" aria-label="Community inbox" className="mt-4 flex gap-1 border-b border-[#2b2b2b]">
@@ -2679,7 +2774,11 @@ function CommunityView({ posts, channels, onGoChannels }: { posts: Post[]; chann
       ) : (
         <div className="mt-4">
           <div className="flex flex-wrap items-center gap-2">
-            <MenuSelect value={channelSel} onChange={setChannelSel} ariaLabel="Filter by Channels" variant="box" options={[{ value: "", label: "Filter by Channels: All" }, ...channels.map((c) => ({ value: String(c.id), label: c.displayName || c.handle }))]} />
+            <MenuSelect value={channelSel} onChange={setChannelSel} ariaLabel="Filter by Channels" variant="box" options={[{ value: "", label: "Filter by Channels: All" }, ...channels.map((c) => ({ value: String(c.id), label: `${c.displayName || c.handle} · ${PLATFORM_META[c.platform].label}` }))]} />
+            <label className="flex min-h-10 items-center gap-2 rounded-lg border border-[#3a3a3a] bg-[#1b1b1b] px-3 focus-within:border-[#a9dd8e]">
+              <span className="sr-only">Search comments and posts</span>
+              <input type="search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search posts & comments" aria-label="Search comments and posts" className="w-44 bg-transparent text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none" />
+            </label>
             <MenuSelect value={statusSel} onChange={setStatusSel} ariaLabel="Filter by status" variant="box" options={[{ value: "all", label: "Filter by status: All" }, { value: "unanswered", label: "Unanswered" }, { value: "answered", label: "Answered" }]} />
             <MenuSelect value={sortSel} onChange={setSortSel} ariaLabel="Filter and sort" variant="box" options={[{ value: "newest", label: "Sort: Newest first" }, { value: "oldest", label: "Sort: Oldest first" }]} />
             <button type="button" disabled className="min-h-10 rounded-lg border border-[#3a3a3a] px-3.5 text-sm font-semibold text-zinc-500" title="Nothing to resolve yet">Bulk resolve</button>
@@ -2735,17 +2834,43 @@ function CommunityView({ posts, channels, onGoChannels }: { posts: Post[]; chann
 
 /* ---------- Insights, full (Buffer audit item 7) ---------- */
 
-function InsightsFull({ posts, channels, stats }: { posts: Post[]; channels: Channel[]; stats: Dashboard["stats"] | undefined }) {
+function InsightsFull({ posts, channels, stats, focusChannelId }: { posts: Post[]; channels: Channel[]; stats: Dashboard["stats"] | undefined; focusChannelId?: number | null }) {
   const [range, setRange] = useState("7");
   const [customFrom, setCustomFrom] = useState("");
   const [customTo, setCustomTo] = useState("");
   const [topBy, setTopBy] = useState<"reactions" | "comments">("reactions");
   const [followMode, setFollowMode] = useState<"bar" | "line" | "growth">("bar");
-  const [chanFilter, setChanFilter] = useState("");
+  const [chanFilter, setChanFilter] = useState(focusChannelId ? String(focusChannelId) : "");
   const [tagFilter, setTagFilter] = useState("");
+  const [appliedRange, setAppliedRange] = useState<{ from: string; to: string } | null>(null);
+  const [rangeMsg, setRangeMsg] = useState("");
+  const [detailChannelId, setDetailChannelId] = useState<number | null>(null);
   const published = posts.filter((p) => p.status === "published" || p.status === "partial");
-  const totalViews = published.reduce((s, p) => s + p.targets.reduce((a, t) => a + (t.views ?? 0), 0), 0);
-  const top5 = [...published].sort((a, b) => b.targets.reduce((s, t) => s + (t.views ?? 0), 0) - a.targets.reduce((s, t) => s + (t.views ?? 0), 0)).slice(0, 5);
+  const rangedPublished = published.filter((p) => {
+    if (chanFilter && !p.targets.some((t) => t.channelId === Number(chanFilter))) return false;
+    if (tagFilter && !parseTagNames(p.hashtags).some((t) => t.toLowerCase() === tagFilter.toLowerCase())) return false;
+    if (!p.publishedAt) return false;
+    const k = pktDayKey(p.publishedAt);
+    if (range === "custom" && appliedRange) return k >= appliedRange.from && k <= appliedRange.to;
+    if (range === "7" || range === "30") return k >= shiftDayKey(pktTodayKey(), -(Number(range) - 1));
+    if (range === "mtd") return k >= `${pktTodayKey().slice(0, 8)}01`;
+    return true;
+  });
+  const totalViews = rangedPublished.reduce((s, p) => s + p.targets.reduce((a, t) => a + (t.views ?? 0), 0), 0);
+  const top5 = [...rangedPublished].sort((a, b) => b.targets.reduce((s, t) => s + (t.views ?? 0), 0) - a.targets.reduce((s, t) => s + (t.views ?? 0), 0)).slice(0, 5);
+  const exportCsv = () => {
+    const rows: string[][] = [["Title", "Published (PKT)", "Channels", "Views"]];
+    for (const p of rangedPublished) {
+      rows.push([p.title || p.content, p.publishedAt ? fmtPKT(p.publishedAt) : "", p.targets.map((t) => `${t.handle} (${t.platform})`).join("; "), String(p.targets.reduce((s, t) => s + (t.views ?? 0), 0))]);
+    }
+    const csv = rows.map((r) => r.map((c) => `"${c.replace(/"/g, '""')}"`).join(",")).join("\n");
+    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "postboard-insights.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+  };
   const dayCounts = Array.from({ length: 7 }, (_, i) => {
     const d = new Date(Date.now() - (6 - i) * 86_400_000);
     const key = pktDayKey(d.toISOString());
@@ -2775,16 +2900,19 @@ function InsightsFull({ posts, channels, stats }: { posts: Post[]; channels: Cha
           <span className="flex flex-wrap items-center gap-2">
             <label className="flex items-center gap-1.5 text-sm text-zinc-300">From <input type="date" value={customFrom} onChange={(e) => setCustomFrom(e.target.value)} aria-label="Custom range start date" className="min-h-9 rounded-lg border border-[#3a3a3a] bg-[#141414] px-2 text-sm text-zinc-100 [color-scheme:dark]" /></label>
             <label className="flex items-center gap-1.5 text-sm text-zinc-300">To <input type="date" value={customTo} onChange={(e) => setCustomTo(e.target.value)} aria-label="Custom range end date" className="min-h-9 rounded-lg border border-[#3a3a3a] bg-[#141414] px-2 text-sm text-zinc-100 [color-scheme:dark]" /></label>
+            <button type="button" onClick={() => { if (!customFrom || !customTo) { setRangeMsg("Pick both a From and a To date first."); return; } if (customFrom > customTo) { setRangeMsg("The From date is after the To date — swap them and apply again."); return; } setAppliedRange({ from: customFrom, to: customTo }); setRangeMsg(`Showing ${customFrom} to ${customTo}.`); }} className="min-h-9 rounded-lg bg-[#a9dd8e] px-3.5 text-sm font-bold text-[#14240c]">Apply</button>
+            {rangeMsg ? <span className="text-xs text-zinc-400" role="status">{rangeMsg}</span> : null}
           </span>
         ) : null}
         <span className="ml-auto flex gap-2">
-          <MenuSelect value={chanFilter} onChange={setChanFilter} ariaLabel="Filter by Channels" variant="box" options={[{ value: "", label: "Filter by Channels: All" }, ...channels.map((c) => ({ value: String(c.id), label: c.displayName || c.handle }))]} />
+          <MenuSelect value={chanFilter} onChange={setChanFilter} ariaLabel="Filter by Channels" variant="box" options={[{ value: "", label: "Filter by Channels: All" }, ...channels.map((c) => ({ value: String(c.id), label: `${c.displayName || c.handle} · ${PLATFORM_META[c.platform].label}` }))]} />
+          <button type="button" onClick={exportCsv} className="min-h-10 rounded-lg border border-[#3a3a3a] px-3.5 text-sm font-semibold text-zinc-100 hover:bg-white/5">Export CSV</button>
           <MenuSelect value={tagFilter} onChange={setTagFilter} ariaLabel="Filter by Tags" variant="box" options={[{ value: "", label: "Filter by Tags: All" }, ...[...new Set(posts.flatMap((p) => parseTagNames(p.hashtags)))].map((t) => ({ value: t, label: `#${t}` }))]} />
         </span>
       </div>
       <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7">
         {[
-          { label: "Posts", value: String(published.length) },
+          { label: "Posts", value: String(rangedPublished.length) },
           { label: "Total Followers", value: "0" },
           { label: "Reactions", value: "—" },
           { label: "Comments", value: "0" },
@@ -2834,13 +2962,37 @@ function InsightsFull({ posts, channels, stats }: { posts: Post[]; channels: Cha
                   <td className="px-4 py-3 text-zinc-400">—</td>
                   <td className="px-4 py-3 text-zinc-400">0</td>
                   <td className="px-4 py-3 text-zinc-400">—</td>
-                  <td className="px-4 py-3"><button type="button" className="min-h-8 rounded-md border border-[#3a3a3a] px-2.5 text-xs font-semibold text-zinc-200">View More</button></td>
+                  <td className="px-4 py-3"><button type="button" onClick={() => setDetailChannelId(detailChannelId === ch.id ? null : ch.id)} aria-expanded={detailChannelId === ch.id} className="min-h-8 rounded-md border border-[#3a3a3a] px-2.5 text-xs font-semibold text-zinc-200">{detailChannelId === ch.id ? "Hide" : "View More"}</button></td>
                 </tr>
               );
             })}
           </tbody>
         </table>
       </div>
+      {detailChannelId != null ? (() => {
+        const ch = channels.find((c) => c.id === detailChannelId);
+        if (!ch) return null;
+        const cp = rangedPublished.filter((p) => p.targets.some((t) => t.channelId === ch.id));
+        const views = cp.reduce((s, p) => s + p.targets.filter((t) => t.channelId === ch.id).reduce((a, t) => a + (t.views ?? 0), 0), 0);
+        return (
+          <div className="mt-4 rounded-xl border border-[#2b2b2b] bg-[#1b1b1b] p-4">
+            <p className="flex flex-wrap items-center gap-2 text-sm">
+              <ChannelAvatar channel={ch} size={28} />
+              <strong className="text-zinc-100">{ch.displayName || ch.handle}</strong>
+              <span className="text-zinc-500">{PLATFORM_META[ch.platform].label} · {ch.connected ? "Connected" : "Not connected"}</span>
+              <button type="button" onClick={() => setDetailChannelId(null)} className="ml-auto min-h-8 rounded-md px-2 text-xs font-semibold text-zinc-400">Close</button>
+            </p>
+            <p className="mt-2 text-sm text-zinc-300">{cp.length} published {cp.length === 1 ? "post" : "posts"} in this range · {views.toLocaleString()} reported views. Reactions, comments and engagement rate appear once the channel reports them — nothing is estimated.</p>
+            {cp.length > 0 ? (
+              <ul className="mt-2 space-y-1.5">
+                {cp.map((p) => (
+                  <li key={p.id} className="flex items-center gap-2 text-sm text-zinc-200"><MediaThumb blobUrl={p.mediaBlobUrl} mediaUrl={p.mediaUrl} mime={p.mediaMime} title={p.title || p.content} className="h-8 w-8 shrink-0 rounded-md" /><span className="min-w-0 flex-1 truncate">{p.title || p.content}</span><span className="text-xs text-zinc-500">{p.publishedAt ? fmtPKT(p.publishedAt) : ""}</span></li>
+                ))}
+              </ul>
+            ) : null}
+          </div>
+        );
+      })() : null}
       <h2 className="mt-6 font-display text-base font-bold text-zinc-100">Followers</h2>
       <div className="mt-3 flex rounded-lg border border-[#2e2e2e] bg-[#1a1a1a] p-0.5 w-fit" role="radiogroup" aria-label="Followers chart type">
         {([["bar", "Bar"], ["line", "Line"], ["growth", "Growth"]] as const).map(([v, label]) => (
@@ -2872,12 +3024,37 @@ function InsightsFull({ posts, channels, stats }: { posts: Post[]; channels: Cha
 
 type SettingsSection = "profile" | "preferences" | "notifications" | "org-general" | "org-channels" | "team" | "tags" | "channel-groups" | "saved-replies" | "api" | "apps" | "beta" | "refer" | "integrations";
 
-function SettingsFullView({ orgName, email, channels, groups, posts, betaOn, onToggleBeta, onSaveOrg, onGo }: {
+function SettingsFullView({ orgName, email, channels, groups, posts, betaOn, onToggleBeta, onSaveOrg, onGo, profile, onAccountDeleted, onViewCalendar }: {
   orgName: string; email: string; channels: Channel[]; groups: Group[]; posts: Post[]; betaOn: boolean;
   onToggleBeta: (on: boolean) => void; onSaveOrg: (name: string, mail: string) => void; onGo: (view: View) => void;
+  profile?: Profile | null; onAccountDeleted?: () => void; onViewCalendar?: (ch: Channel) => void;
 }) {
+  const settingsQueryClient = useQueryClient();
+  const [deleteStep, setDeleteStep] = useState(0);
+  const [deleteError, setDeleteError] = useState("");
+  const deleteAccountMut = useMutation({
+    mutationFn: api.deleteAccount,
+    onSuccess: () => { onAccountDeleted?.(); },
+    onError: (e) => setDeleteError(e instanceof Error ? e.message : "Deleting the account failed — try again."),
+  });
+  const [prefs, setPrefs] = useState<Record<string, string>>(() => loadLocal<Record<string, string>>("postboard-prefs", {}));
+  const [prefsSaved, setPrefsSaved] = useState(false);
+  const [notifSaved, setNotifSaved] = useState(false);
+  const [orgDraft, setOrgDraft] = useState(orgName);
+  const [orgSaved, setOrgSaved] = useState(false);
+  const [groupDrafts, setGroupDrafts] = useState<Record<number, string>>({});
+  const [newGroupName, setNewGroupName] = useState("");
+  const [confirmDeleteGroupId, setConfirmDeleteGroupId] = useState<number | null>(null);
+  const groupMut = useMutation({
+    mutationFn: async (op: { kind: "create" | "rename" | "delete"; id?: number; name?: string }) => {
+      if (op.kind === "create") return api.createGroup({ name: op.name ?? "" });
+      if (op.kind === "rename") return api.renameGroup({ id: op.id ?? 0, name: op.name ?? "" });
+      return api.deleteGroup({ id: op.id ?? 0 });
+    },
+    onSuccess: () => { void settingsQueryClient.invalidateQueries({ queryKey: ["dashboard"] }); setConfirmDeleteGroupId(null); setNewGroupName(""); },
+  });
   const [section, setSection] = useState<SettingsSection>("profile");
-  const [nameDraft, setNameDraft] = useState(orgName);
+  const [nameDraft, setNameDraft] = useState(profile?.displayName || orgName);
   const [backupEmail, setBackupEmail] = useState("");
   const [twoFactor, setTwoFactor] = useState(false);
   const [timezone, setTimezone] = useState("Karachi");
@@ -2885,7 +3062,14 @@ function SettingsFullView({ orgName, email, channels, groups, posts, betaOn, onT
   const [newReply, setNewReply] = useState("");
   const [extraTags, setExtraTags] = useState<string[]>(() => loadLocal<string[]>("postboard-tags-extra", []));
   const [newTag, setNewTag] = useState("");
-  const [teamMembers, setTeamMembers] = useState<string[]>(() => loadLocal<string[]>("postboard-team", []));
+  type TeamMember = { email: string; role: string };
+  const [teamMembers, setTeamMembers] = useState<TeamMember[]>(() => {
+    const raw = loadLocal<unknown[]>("postboard-team", []);
+    return raw
+      .map((m) => (typeof m === "string" ? { email: m, role: "Editor" } : (m as TeamMember)))
+      .filter((m) => m && typeof m.email === "string");
+  });
+  const [teamRole, setTeamRole] = useState("Editor");
   const [teamInvite, setTeamInvite] = useState("");
   const [notif, setNotif] = useState<Record<string, { email: boolean; push: boolean }>>(() => loadLocal("postboard-notif", {}));
   const [unsubAll, setUnsubAll] = useState(false);
@@ -2894,7 +3078,7 @@ function SettingsFullView({ orgName, email, channels, groups, posts, betaOn, onT
   useEffect(() => saveLocal("postboard-team", teamMembers), [teamMembers]);
   useEffect(() => saveLocal("postboard-notif", notif), [notif]);
   const postTags = [...new Set(posts.flatMap((p) => parseTagNames(p.hashtags)))].sort();
-  const allTagsFull = [...new Set([...postTags, ...extraTags])].sort();
+  const allTagsFull = [...new Map([...postTags, ...groups.map((g) => g.name.replace(/\s+/g, "")), ...extraTags].map((t) => [t.toLowerCase(), t] as const)).values()].sort();
   const nav: { heading: string; items: [SettingsSection, string][] }[] = [
     { heading: "Account", items: [["profile", "Profile"], ["preferences", "Preferences"], ["notifications", "Notifications"]] },
     { heading: "Organization", items: [["org-general", "General"], ["org-channels", "Channels"], ["team", "Team"]] },
@@ -2909,11 +3093,11 @@ function SettingsFullView({ orgName, email, channels, groups, posts, betaOn, onT
   return (
     <section aria-label="Settings">
       <div className="grid gap-5 lg:grid-cols-[220px_1fr]">
-        <nav aria-label="Settings sections" className="flex gap-4 overflow-x-auto lg:flex-col lg:gap-5 lg:overflow-visible">
+        <nav aria-label="Settings sections" className="flex flex-wrap gap-4 lg:flex-col lg:flex-nowrap lg:gap-5">
           {nav.map((g) => (
             <div key={g.heading} className="shrink-0">
               <p className="px-2 text-[11px] font-bold uppercase tracking-wider text-zinc-500">{g.heading}</p>
-              <div className="mt-1 flex lg:flex-col">
+              <div className="mt-1 flex flex-wrap lg:flex-col lg:flex-nowrap">
                 {g.items.map(([key, label]) => (
                   <button key={key} type="button" onClick={() => setSection(key)} aria-current={section === key ? "page" : undefined} className={`min-h-9 whitespace-nowrap rounded-lg px-2.5 text-left text-sm ${section === key ? "bg-[#262626] font-semibold text-white" : "text-zinc-300 hover:bg-white/5"}`}>
                     {label}{key === "api" ? <span className="ml-2 rounded-md bg-[#5f3d55] px-1.5 py-0.5 text-[10px] font-bold text-[#eec3dd]">New</span> : null}
@@ -2929,29 +3113,64 @@ function SettingsFullView({ orgName, email, channels, groups, posts, betaOn, onT
               <h2 className="font-display text-base font-bold text-zinc-100">Profile</h2>
               <p className="mt-3 rounded-lg bg-[#3a2f14] px-3 py-2 text-sm text-[#f0d9a0]">Signed in with Google — your name, email and photo come from your Google account. Change your display name and picture on the Profile page.</p>
               <div className="mt-4 flex items-center gap-3">
-                <span aria-hidden className="flex h-16 w-16 items-center justify-center rounded-xl bg-[#7c6ff0] font-display text-2xl font-black text-white">{(orgName || "M").slice(0, 1).toUpperCase()}</span>
-                <p className="text-sm text-zinc-400">Avatar — use a square image, 180×180 or larger.</p>
+                <ProfileAvatar profile={profile ?? null} size={64} rounded="rounded-xl" />
+                <p className="text-sm text-zinc-400">Your photo is the one from your Google account — the same photo shown in the organization menu.</p>
               </div>
               <label className="mt-4 block"><span className="text-sm font-medium text-zinc-200">Name</span><input value={nameDraft} onChange={(e) => setNameDraft(e.target.value)} maxLength={80} aria-label="Name" className={input} /></label>
               <p className="mt-3 text-sm text-zinc-300">Email: <span className="text-zinc-100">{email}</span> <span className="ml-1 rounded-full bg-[#2e4423] px-2 py-0.5 text-xs font-semibold text-[#c9ecb2]">Verified</span></p>
-              <label className="mt-3 block"><span className="text-sm font-medium text-zinc-200">Backup Email</span><input value={backupEmail} onChange={(e) => setBackupEmail(e.target.value)} maxLength={160} inputMode="email" aria-label="Backup Email" placeholder="you@backup.example" className={input} /></label>
+              <label className="mt-3 block"><span className="text-sm font-medium text-zinc-200">Backup Email</span><input value={backupEmail} onChange={(e) => setBackupEmail(e.target.value)} maxLength={160} inputMode="email" aria-label="Backup Email" placeholder="" className={input} /><span className="mt-1 block text-xs text-zinc-500">Optional — used only if you lose access to your main email.</span></label>
               <label className="mt-3 block"><span className="text-sm font-medium text-zinc-200">Password</span><input type="password" value="••••••••••" readOnly aria-label="Password (managed by Google sign-in)" className={input} /></label>
               <p className="mt-1 text-xs text-zinc-500">No PostBoard password — you sign in with Google. Password changes happen in your Google Account.</p>
               <div className="mt-4 flex items-center gap-3"><span className="flex-1 text-sm"><span className="block font-semibold text-zinc-100">Two Factor Authentication</span><span className="block text-zinc-500">Extra sign-in step for this account.</span></span>{toggle("Two Factor Authentication", twoFactor, setTwoFactor)}</div>
-              <span className="mt-4 flex gap-2">
+              <span className="mt-4 flex flex-wrap items-center gap-2">
                 <button type="button" onClick={() => onSaveOrg(nameDraft.trim() || orgName, email)} className="min-h-10 rounded-lg bg-[#a9dd8e] px-4 text-sm font-bold text-[#14240c]">Save profile</button>
-                <button type="button" disabled className="min-h-10 rounded-lg px-3 text-sm font-semibold text-red-400/60" title="Account deletion is handled by Muse support">Delete account</button>
+                {deleteStep === 0 ? (
+                  <button type="button" onClick={() => setDeleteStep(1)} className="min-h-10 rounded-lg px-3 text-sm font-semibold text-red-400 hover:bg-white/5">Delete account</button>
+                ) : null}
               </span>
+              {deleteStep > 0 ? (
+                <div className="mt-3 rounded-lg border border-red-900/60 bg-[#2a1414] p-3 text-sm text-red-100">
+                  <p className="font-semibold">Delete your PostBoard account?</p>
+                  <p className="mt-1 text-red-200/85">This permanently deletes your channels, groups, posts and library items from PostBoard. It cannot be undone. Your Google account itself is not affected.</p>
+                  {deleteError ? <p role="alert" className="mt-2 font-semibold text-red-200">{deleteError}</p> : null}
+                  <span className="mt-3 flex flex-wrap gap-2">
+                    <button type="button" disabled={deleteAccountMut.isPending} onClick={() => deleteAccountMut.mutate({})} className="min-h-9 rounded-lg bg-red-500 px-3.5 text-sm font-bold text-white disabled:opacity-50">{deleteAccountMut.isPending ? "Deleting…" : "Yes, delete my account"}</button>
+                    <button type="button" onClick={() => { setDeleteStep(0); setDeleteError(""); }} className="min-h-9 rounded-lg border border-red-300/30 px-3.5 text-sm font-semibold text-red-100">Keep my account</button>
+                  </span>
+                </div>
+              ) : null}
             </div>
           ) : section === "preferences" ? (
             <div className={card}>
               <h2 className="font-display text-base font-bold text-zinc-100">Preferences</h2>
               <dl className="mt-3 divide-y divide-[#2b2b2b] text-sm">
-                {[["Appearance", "Dark"], ["Time Format", "12-hour"], ["Start of Week", "Sunday"], ["Landing Page", "Schedule"], ["Default Posting Action", "Next Available"], ["Mentions Counter", "On"]].map(([k, v]) => (
-                  <div key={k} className="flex items-center justify-between py-3"><dt className="text-zinc-300">{k}</dt><dd className="font-medium text-zinc-100">{v}</dd></div>
+                {([
+                  ["Appearance", "appearance", [["Dark", "Dark"], ["Light", "Light"]]],
+                  ["Time Format", "timeFormat", [["12-hour", "12-hour"], ["24-hour", "24-hour"]]],
+                  ["Start of Week", "startOfWeek", [["Sunday", "Sunday"], ["Monday", "Monday"]]],
+                  ["Landing Page", "landingPage", [["Schedule", "Schedule"], ["Home", "Home"]]],
+                  ["Default Posting Action", "defaultAction", [["Next Available", "Next Available"], ["Set Date and Time", "Set Date and Time"]]],
+                  ["Mentions Counter", "mentionsCounter", [["On", "On"], ["Off", "Off"]]],
+                  ["Language", "language", [["English (US)", "English (US)"], ["English (UK)", "English (UK)"], ["Urdu", "Urdu"]]],
+                  ["Date Format", "dateFormat", [["DD/MM/YYYY", "DD/MM/YYYY"], ["MM/DD/YYYY", "MM/DD/YYYY"], ["YYYY-MM-DD", "YYYY-MM-DD"]]],
+                  ["Currency", "currency", [["PKR", "PKR (₨)"], ["USD", "USD ($)"], ["EUR", "EUR (€)"], ["GBP", "GBP (£)"]]],
+                ] as [string, string, [string, string][]][]).map(([label, key, opts]) => (
+                  <div key={key} className="flex items-center justify-between gap-3 py-3">
+                    <dt className="text-zinc-300">{label}</dt>
+                    <dd>
+                      <MenuSelect
+                        value={prefs[key] ?? opts[0]?.[0] ?? ""}
+                        onChange={(v) => { const next = { ...prefs, [key]: v }; setPrefs(next); saveLocal("postboard-prefs", next); setPrefsSaved(true); }}
+                        ariaLabel={`${label} preference`}
+                        variant="box"
+                        options={opts.map(([value, lab]) => ({ value, label: lab }))}
+                      />
+                    </dd>
+                  </div>
                 ))}
-                <div className="flex items-center justify-between py-3"><dt className="text-zinc-300">Timezone</dt><dd><MenuSelect value={timezone} onChange={setTimezone} ariaLabel="Timezone preference" variant="box" options={[{ value: "Karachi", label: "Karachi" }]} /></dd></div>
+                <div className="flex items-center justify-between py-3"><dt className="text-zinc-300">Timezone</dt><dd><MenuSelect value={timezone} onChange={(v) => { setTimezone(v); const next = { ...prefs, timezone: v }; setPrefs(next); saveLocal("postboard-prefs", next); setPrefsSaved(true); }} ariaLabel="Timezone preference" variant="box" options={[{ value: "Karachi", label: "Asia/Karachi" }]} /></dd></div>
               </dl>
+              <p className="mt-3 text-sm" role="status">{prefsSaved ? <span className="font-semibold text-[#a9dd8e]">Preferences saved on this device.</span> : <span className="text-zinc-500">Changes save as you pick them and apply on this device.</span>}</p>
             </div>
           ) : section === "notifications" ? (
             <div className={card}>
@@ -2970,12 +3189,20 @@ function SettingsFullView({ orgName, email, channels, groups, posts, betaOn, onT
                 })}
               </div>
               <div className="mt-3 flex items-center gap-3 border-t border-[#2b2b2b] pt-4"><span className="flex-1 text-sm font-semibold text-zinc-100">Unsubscribe from all</span>{toggle("Unsubscribe from all notifications", unsubAll, setUnsubAll)}</div>
+              <span className="mt-4 flex flex-wrap items-center gap-3">
+                <button type="button" onClick={() => setNotifSaved(true)} className="min-h-10 rounded-lg bg-[#a9dd8e] px-4 text-sm font-bold text-[#14240c]">Save notification settings</button>
+                {notifSaved ? <span role="status" className="text-sm font-semibold text-[#a9dd8e]">Saved — these choices apply on this device.</span> : null}
+              </span>
             </div>
           ) : section === "org-general" ? (
             <div className={card}>
               <h2 className="font-display text-base font-bold text-zinc-100">General</h2>
+              <label className="mt-3 block"><span className="text-sm font-medium text-zinc-200">Organization Name</span><input value={orgDraft} onChange={(e) => { setOrgDraft(e.target.value); setOrgSaved(false); }} maxLength={80} aria-label="Organization Name" className={input} /></label>
+              <span className="mt-2 flex flex-wrap items-center gap-3">
+                <button type="button" onClick={() => { onSaveOrg(orgDraft.trim() || orgName, email); setOrgSaved(true); }} className="min-h-9 rounded-lg bg-[#a9dd8e] px-3.5 text-sm font-bold text-[#14240c]">Save organization name</button>
+                {orgSaved ? <span role="status" className="text-sm font-semibold text-[#a9dd8e]">Saved.</span> : null}
+              </span>
               <dl className="mt-3 divide-y divide-[#2b2b2b] text-sm">
-                <div className="flex justify-between py-3"><dt className="text-zinc-300">Organization Name</dt><dd className="font-medium text-zinc-100">{orgName}</dd></div>
                 <div className="flex justify-between py-3"><dt className="text-zinc-300">Creation Date</dt><dd className="font-medium text-zinc-100">December 1, 2026</dd></div>
                 <div className="flex justify-between py-3"><dt className="text-zinc-300">Account Ownership</dt><dd className="font-medium text-zinc-100">{email} (Owner)</dd></div>
               </dl>
@@ -2984,7 +3211,7 @@ function SettingsFullView({ orgName, email, channels, groups, posts, betaOn, onT
           ) : section === "org-channels" ? (
             <div className={card}>
               <h2 className="font-display text-base font-bold text-zinc-100">Channels</h2>
-              <p className="mt-1 text-sm text-zinc-400">{channels.length} channels connected · Unlimited channels</p>
+              <p className="mt-1 text-sm text-zinc-400">{connectedCountText(channels.filter((c) => c.connected).length, channels.length)} · Unlimited channels</p>
               <ul className="mt-3 divide-y divide-[#2b2b2b]">{channels.map((c) => (<li key={c.id} className="flex items-center gap-3 py-3 text-sm"><PlatformDot platform={c.platform} /><span className="flex-1 text-zinc-100">{c.displayName || c.handle}</span><span className={c.connected ? "text-[#a9dd8e]" : "text-[#e8a13a]"}>{c.connected ? "Connected" : "Needs refresh"}</span></li>))}</ul>
               <button type="button" onClick={() => onGo("channels")} className="mt-3 min-h-9 rounded-lg border border-[#3a3a3a] px-3.5 text-sm font-semibold text-zinc-100">Open Channels page</button>
             </div>
@@ -2993,10 +3220,19 @@ function SettingsFullView({ orgName, email, channels, groups, posts, betaOn, onT
               <h2 className="font-display text-base font-bold text-zinc-100">Team</h2>
               <p className="mt-1.5 text-sm leading-relaxed text-zinc-400">Invite teammates to draft, approve and publish together. Unlimited team members, approvals and shared drafts are all included.</p>
               <ul className="mt-3 space-y-1.5 text-sm text-zinc-300"><li>✓ Unlimited users</li><li>✓ Approvals before anything goes out</li><li>✓ Shared drafts and saved replies</li></ul>
-              {teamMembers.length ? (<ul className="mt-4 space-y-2">{teamMembers.map((m) => (<li key={m} className="flex items-center gap-2 rounded-lg bg-[#141414] px-3 py-2 text-sm text-zinc-200"><span className="min-w-0 flex-1">{m}</span><span className="text-xs text-zinc-500">Invited</span><button type="button" onClick={() => setTeamMembers((prev) => prev.filter((x) => x !== m))} aria-label={`Remove ${m}`} className="text-red-400">✕</button></li>))}</ul>) : <p className="mt-3 text-sm text-zinc-500">No teammates invited yet.</p>}
-              <form className="mt-4 flex gap-2" onSubmit={(e) => { e.preventDefault(); const v = teamInvite.trim(); if (v && !teamMembers.includes(v)) setTeamMembers((prev) => [...prev, v]); setTeamInvite(""); }}>
+              <div className="mt-3 rounded-lg bg-[#141414] px-3 py-2.5 text-sm text-zinc-300">
+                <p className="font-semibold text-zinc-100">What each role can do</p>
+                <ul className="mt-1.5 space-y-1 text-zinc-400">
+                  <li><strong className="text-zinc-200">Admin</strong> — everything, including channels, billing and removing members.</li>
+                  <li><strong className="text-zinc-200">Editor</strong> — create, edit, schedule and publish posts; reply in Community.</li>
+                  <li><strong className="text-zinc-200">Viewer</strong> — read-only: see the queue, calendar and insights, change nothing.</li>
+                </ul>
+              </div>
+              {teamMembers.length ? (<ul className="mt-4 space-y-2">{teamMembers.map((m) => (<li key={m.email} className="flex flex-wrap items-center gap-2 rounded-lg bg-[#141414] px-3 py-2 text-sm text-zinc-200"><span className="min-w-0 flex-1">{m.email}</span><span className="text-xs text-zinc-500">Invited</span><MenuSelect value={m.role} onChange={(role) => setTeamMembers((prev) => prev.map((x) => (x.email === m.email ? { ...x, role } : x)))} ariaLabel={`Role for ${m.email}`} variant="box" options={[{ value: "Admin", label: "Admin" }, { value: "Editor", label: "Editor" }, { value: "Viewer", label: "Viewer" }]} /><button type="button" onClick={() => setTeamMembers((prev) => prev.filter((x) => x.email !== m.email))} aria-label={`Remove ${m.email}`} className="text-red-400">✕</button></li>))}</ul>) : <p className="mt-3 text-sm text-zinc-500">No teammates invited yet.</p>}
+              <form className="mt-4 flex flex-wrap gap-2" onSubmit={(e) => { e.preventDefault(); const v = teamInvite.trim(); if (v && !teamMembers.some((x) => x.email === v)) setTeamMembers((prev) => [...prev, { email: v, role: teamRole }]); setTeamInvite(""); }}>
                 <label className="sr-only" htmlFor="team-invite-email">Teammate email</label>
                 <input id="team-invite-email" value={teamInvite} onChange={(e) => setTeamInvite(e.target.value)} maxLength={160} inputMode="email" placeholder="teammate@email.com" className="min-h-10 flex-1 rounded-lg border border-[#3a3a3a] bg-[#141414] px-3 text-sm text-zinc-100" />
+                <MenuSelect value={teamRole} onChange={setTeamRole} ariaLabel="Role for the new teammate" variant="box" options={[{ value: "Admin", label: "Admin" }, { value: "Editor", label: "Editor" }, { value: "Viewer", label: "Viewer" }]} />
                 <button type="submit" className="min-h-10 rounded-lg bg-[#a9dd8e] px-4 text-sm font-bold text-[#14240c]">Invite</button>
               </form>
             </div>
@@ -3015,8 +3251,34 @@ function SettingsFullView({ orgName, email, channels, groups, posts, betaOn, onT
           ) : section === "channel-groups" ? (
             <div className={card}>
               <h2 className="font-display text-base font-bold text-zinc-100">Channel Groups</h2>
-              <p className="mt-1.5 text-sm leading-relaxed text-zinc-400">You already group channels in PostBoard — {groups.map((g) => g.name).join(" and ") || "your groups"} — from the Channels page. Groups are included — organise channels any way you like.</p>
-              <button type="button" onClick={() => onGo("channels")} className="mt-3 min-h-9 rounded-lg border border-[#3a3a3a] px-3.5 text-sm font-semibold text-zinc-100">Manage groups</button>
+              <p className="mt-1.5 text-sm leading-relaxed text-zinc-400">Rename, create or delete groups here. Deleting a group keeps its channels — they just become ungrouped.</p>
+              <ul className="mt-3 space-y-3">
+                {groups.map((g) => {
+                  const members = channels.filter((c) => c.groupId === g.id);
+                  return (
+                    <li key={g.id} className="rounded-lg bg-[#141414] px-3 py-3">
+                      <span className="flex flex-wrap items-center gap-2">
+                        <input {...FIELDS.renameGroup.name} value={groupDrafts[g.id] ?? g.name} onChange={(e) => setGroupDrafts((prev) => ({ ...prev, [g.id]: e.target.value }))} aria-label={`Name of group ${g.name}`} className="min-h-9 min-w-40 flex-1 rounded-lg border border-[#3a3a3a] bg-[#1b1b1b] px-2.5 text-sm text-zinc-100" />
+                        <button type="button" disabled={groupMut.isPending || !(groupDrafts[g.id] ?? g.name).trim() || (groupDrafts[g.id] ?? g.name).trim() === g.name} onClick={() => groupMut.mutate({ kind: "rename", id: g.id, name: (groupDrafts[g.id] ?? g.name).trim() })} className="min-h-9 rounded-lg border border-[#3a3a3a] px-3 text-sm font-semibold text-zinc-100 disabled:opacity-40">Rename</button>
+                        {confirmDeleteGroupId === g.id ? (
+                          <>
+                            <button type="button" disabled={groupMut.isPending} onClick={() => groupMut.mutate({ kind: "delete", id: g.id })} className="min-h-9 rounded-lg bg-red-500 px-3 text-sm font-bold text-white disabled:opacity-50">Confirm delete</button>
+                            <button type="button" onClick={() => setConfirmDeleteGroupId(null)} className="min-h-9 rounded-lg px-2.5 text-sm font-semibold text-zinc-300">Cancel</button>
+                          </>
+                        ) : (
+                          <button type="button" onClick={() => setConfirmDeleteGroupId(g.id)} className="min-h-9 rounded-lg px-2.5 text-sm font-semibold text-red-400">Delete</button>
+                        )}
+                      </span>
+                      <p className="mt-1.5 text-xs text-zinc-500">{members.length === 0 ? "No channels in this group yet." : members.map((c) => `${c.displayName || c.handle} (${PLATFORM_META[c.platform].label})`).join(" · ")}</p>
+                    </li>
+                  );
+                })}
+              </ul>
+              <form className="mt-4 flex gap-2" onSubmit={(e) => { e.preventDefault(); if (newGroupName.trim()) groupMut.mutate({ kind: "create", name: newGroupName.trim() }); }}>
+                <label className="sr-only" htmlFor="settings-new-group">New group name</label>
+                <input {...FIELDS.createGroup.name} id="settings-new-group" value={newGroupName} onChange={(e) => setNewGroupName(e.target.value)} placeholder="New group name" className="min-h-10 flex-1 rounded-lg border border-[#3a3a3a] bg-[#141414] px-3 text-sm text-zinc-100" />
+                <button type="submit" disabled={groupMut.isPending || !newGroupName.trim()} className="min-h-10 rounded-lg bg-[#a9dd8e] px-4 text-sm font-bold text-[#14240c] disabled:opacity-40">Create group</button>
+              </form>
             </div>
           ) : section === "saved-replies" ? (
             <div className={card}>
@@ -3036,12 +3298,9 @@ function SettingsFullView({ orgName, email, channels, groups, posts, betaOn, onT
             <div className="space-y-4">
               <div className={card}>
                 <h2 className="font-display text-base font-bold text-zinc-100">Apps &amp; Extras</h2>
-                <ul className="mt-3 divide-y divide-[#2b2b2b] text-sm">
-                  <li className="flex items-center justify-between py-3"><span className="text-zinc-200">Browser Extension</span><span className="text-zinc-500">Share any page straight into your queue</span></li>
-                  <li className="flex items-center justify-between py-3"><span className="text-zinc-200">Mobile Apps</span><span className="text-zinc-500">Android · iOS</span></li>
-                </ul>
+                <p className="mt-1.5 text-sm leading-relaxed text-zinc-400">PostBoard runs in your browser on phone and desktop — there is nothing to install, and no separate extension or app download.</p>
               </div>
-              <AppsView channels={channels} onGo={onGo} />
+              <AppsView channels={channels} onGo={onGo} onViewCalendar={onViewCalendar} />
             </div>
           ) : section === "beta" ? (
             <div className="space-y-4">
@@ -3059,11 +3318,11 @@ function SettingsFullView({ orgName, email, channels, groups, posts, betaOn, onT
               <h2 className="font-display text-base font-bold text-zinc-100">Integrations</h2>
               <p className="mt-1 text-sm text-zinc-400">Connect PostBoard with the tools you already use. Statuses reflect this dashboard only.</p>
               <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                {["Claude", "Zapier", "ChatGPT", "Notion", "Muse", "Manus", "Cursor", "Antigravity", "n8n", "Raycast", "MCP", "Grok", "Perplexity"].map((name) => (
+                {["Claude — AI Assistant", "Zapier", "ChatGPT", "Notion", "Manus", "Cursor", "Antigravity", "n8n", "Raycast", "MCP", "Grok", "Perplexity"].map((name) => (
                   <div key={name} className="rounded-xl border border-[#2b2b2b] bg-[#161616] p-4">
                     <p className="text-sm font-bold text-zinc-100">{name}</p>
-                    <p className="mt-0.5 text-xs text-zinc-500">{name === "Claude" || name === "Muse" ? "Connected through Muse" : "Not connected"}</p>
-                    <button type="button" className="mt-2 min-h-8 rounded-md border border-[#3a3a3a] px-2.5 text-xs font-semibold text-zinc-200">{name === "Claude" || name === "Muse" ? "Manage" : "Connect"}</button>
+                    <p className="mt-0.5 text-xs text-zinc-500">{name === "Claude — AI Assistant" ? "Built in — drafts captions in the composer" : "Not connected"}</p>
+                    <button type="button" className="mt-2 min-h-8 rounded-md border border-[#3a3a3a] px-2.5 text-xs font-semibold text-zinc-200">{name === "Claude — AI Assistant" ? "Built in" : "Connect"}</button>
                   </div>
                 ))}
                 <div className="rounded-xl border border-dashed border-[#3a3a3a] p-4">
@@ -3253,7 +3512,7 @@ export function App() {
   const [expanded, setExpanded] = useState(false);
   const { open: templatesOpen, setOpen: setTemplatesOpen, toggle: toggleTemplates, ref: templatesRef } =
     useDropdown<HTMLSpanElement>();
-  const [listTab, setListTab] = useState<"queue" | "drafts" | "approvals" | "sent">("sent");
+  const [listTab, setListTab] = useState<"queue" | "drafts" | "scheduled" | "approvals" | "sent">("sent");
   const [calView, setCalView] = useState<"week" | "month">(() => {
     try {
       // Month is the default on first open; a saved choice wins afterwards.
@@ -3324,6 +3583,17 @@ export function App() {
   const [selected, setSelected] = useState<number[]>([]);
   const [scheduleInput, setScheduleInput] = useState("");
   const [previewPlatform, setPreviewPlatform] = useState<Platform>("youtube");
+  const [captionOverrides, setCaptionOverrides] = useState<Partial<Record<Platform, string>>>({});
+  const [aiError, setAiError] = useState("");
+  const [aiNote, setAiNote] = useState("");
+  const [discardOpen, setDiscardOpen] = useState(false);
+  const [hashtagMgrOpen, setHashtagMgrOpen] = useState(false);
+  const [newHashtag, setNewHashtag] = useState("");
+  const [goalsOpen, setGoalsOpen] = useState(false);
+  const [goalDrafts, setGoalDrafts] = useState<Record<number, string>>({});
+  const [createTabSeed, setCreateTabSeed] = useState<"ideas" | "templates" | "feeds">("ideas");
+  const [showAllSlots, setShowAllSlots] = useState(false);
+  const [homeShowAll, setHomeShowAll] = useState(false);
   const [formError, setFormError] = useState("");
   const [uploading, setUploading] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -3382,6 +3652,11 @@ export function App() {
     setLibNoFile(false);
     setScheduleInput("");
     setFormError("");
+    setCaptionOverrides({});
+    setAiError("");
+    setAiNote("");
+    setHashtagMgrOpen(false);
+    try { window.localStorage.removeItem("postboard-composer-draft"); } catch { /* storage unavailable */ }
     setPickerOpen(false);
     setPickerSearch("");
     setConnectOpen(false);
@@ -3402,6 +3677,14 @@ export function App() {
         : null,
     );
     setLibraryItemId(p.libraryItemId);
+    try {
+      const parsed = JSON.parse(p.platformCaptions || "{}") as Record<string, unknown>;
+      const ov: Partial<Record<Platform, string>> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === "string") ov[k as Platform] = v;
+      }
+      setCaptionOverrides(ov);
+    } catch { setCaptionOverrides({}); }
     setSelected(p.targets.map((t) => t.channelId));
     setScheduleInput(p.scheduledAt ? pktInputFromISO(p.scheduledAt) : "");
     setSchedMode(p.scheduledAt ? "schedule" : "queue");
@@ -3411,9 +3694,29 @@ export function App() {
   }
 
   function openComposer() {
+    type SavedDraft = { title?: string; content?: string; hashtags?: string; linkUrl?: string; firstComment?: string };
+    let saved: SavedDraft | null = null;
+    try {
+      const raw = window.localStorage.getItem("postboard-composer-draft");
+      if (raw) saved = JSON.parse(raw) as SavedDraft;
+    } catch { saved = null; }
     resetComposer();
     setSchedMode("queue");
+    if (saved && (saved.content || saved.title)) {
+      setTitle(saved.title ?? "");
+      setContent(saved.content ?? "");
+      setHashtags(saved.hashtags ?? "");
+      setLinkUrl(saved.linkUrl ?? "");
+      setFirstComment(saved.firstComment ?? "");
+      setMediaNote("Restored the draft you left in the composer — it is kept on this device until you post or discard it.");
+    }
     setComposerOpen(true);
+  }
+
+  const composerDirty = () => !!(title.trim() || content.trim() || hashtags.trim());
+  function requestCloseComposer() {
+    if (composerDirty()) setDiscardOpen(true);
+    else setComposerOpen(false);
   }
 
   function openComposerAt(dayKey: string, hour: number) {
@@ -3444,6 +3747,25 @@ export function App() {
     setSchedMode("queue");
     setComposerOpen(true);
   }
+
+  useEffect(() => {
+    if (!composerOpen || editingId != null) return;
+    if (!title && !content && !hashtags) return;
+    try {
+      window.localStorage.setItem("postboard-composer-draft", JSON.stringify({ title, content, hashtags, linkUrl, firstComment }));
+    } catch { /* storage unavailable */ }
+  }, [composerOpen, editingId, title, content, hashtags, linkUrl, firstComment]);
+
+  const goalMut = useMutation({
+    mutationFn: api.updateChannelSchedule,
+    onSuccess: invalidate,
+  });
+
+  const reconnectMut = useMutation({
+    mutationFn: api.requestChannelConnection,
+    onSuccess: () => { invalidate(); setFormError(""); setMediaNote("Checking that channel now — it unlocks here once PostBoard confirms the account is reachable."); },
+    onError: (e) => setFormError(e instanceof Error ? e.message : "Could not start the connection check."),
+  });
 
   const createMut = useMutation({
     mutationFn: api.createPost,
@@ -3477,8 +3799,13 @@ export function App() {
       setContent(r.caption);
       if (r.hashtags) setHashtags(r.hashtags);
       setShowHashtags(true);
+      setAiError("");
+      setAiNote("Caption updated by the AI Assistant — edit it freely before posting.");
     },
-    onError: (e) => setFormError(e instanceof Error ? e.message : "The AI assistant could not suggest a caption."),
+    onError: (e) => {
+      setAiNote("");
+      setAiError(e instanceof Error ? e.message : "The AI Assistant isn't available right now, so no caption was generated — your text hasn't changed.");
+    },
   });
 
   const pickerAddMut = useMutation({
@@ -3521,6 +3848,7 @@ export function App() {
     return {
       title: title.trim(),
       content: content.trim(),
+      platformCaptions: JSON.stringify(captionOverrides),
       hashtags: hashtags.trim(),
       mediaUrl: media ? "" : mediaUrl.trim(),
       mediaBlobKey: media?.blobKey ?? null,
@@ -3545,8 +3873,26 @@ export function App() {
       return;
     }
     if (mode === "schedule" && !isoFromPktInput(scheduleInput)) {
-      setFormError("Pick a date and time for the schedule (PKT).");
+      setFormError("Pick a date and time for the schedule (Asia/Karachi).");
       return;
+    }
+    if (mode === "schedule") {
+      const when = isoFromPktInput(scheduleInput);
+      if (when && new Date(when).getTime() <= Date.now()) {
+        setFormError("That time is in the past (Asia/Karachi) — pick a future date and time.");
+        return;
+      }
+    }
+    if (mode !== "draft") {
+      const unconnected = selected
+        .map((id) => channels.find((c) => c.id === id))
+        .filter((c) => c && !c.connected);
+      if (unconnected.length > 0) {
+        setFormError(
+          `${unconnected.map((c) => c!.displayName || c!.handle).join(", ")} ${unconnected.length === 1 ? "is" : "are"} not connected, so this would fail there. Reconnect ${unconnected.length === 1 ? "it" : "them"} from the channel picker, remove ${unconnected.length === 1 ? "it" : "them"}, or Save as draft instead.`,
+        );
+        return;
+      }
     }
     if (editingId != null) {
       if (mode === "now") {
@@ -3629,6 +3975,10 @@ export function App() {
 
   const listTabPosts = useMemo(() => {
     if (listTab === "drafts") return posts.filter((p) => p.status === "draft");
+    if (listTab === "scheduled")
+      return posts
+        .filter((p) => p.status === "scheduled" || p.status === "publishing")
+        .sort((a, b) => new Date(a.scheduledAt ?? 0).getTime() - new Date(b.scheduledAt ?? 0).getTime());
     return queuePosts;
   }, [listTab, posts, queuePosts]);
 
@@ -3653,9 +4003,10 @@ export function App() {
   }).format(new Date());
   const homeTodayKey = pktTodayKey();
   const homeWeekStartKey = sundayKeyOf(homeTodayKey);
+  const homeWeekEndKey = shiftDayKey(homeWeekStartKey, 6);
   const pulseRangeLabel = (() => {
     const s = dayParts(homeWeekStartKey);
-    const e = dayParts(homeTodayKey);
+    const e = dayParts(homeWeekEndKey);
     return s.monthShort === e.monthShort
       ? `${s.monthShort} ${s.dayNum} to ${e.dayNum}`
       : `${s.monthShort} ${s.dayNum} to ${e.monthShort} ${e.dayNum}`;
@@ -3663,7 +4014,7 @@ export function App() {
   const pulsePosts = publishedPosts.filter((p) => {
     if (!p.publishedAt) return false;
     const k = pktDayKey(p.publishedAt);
-    return k >= homeWeekStartKey && k <= homeTodayKey;
+    return k >= homeWeekStartKey && k <= homeWeekEndKey;
   });
   const weekStreak = (() => {
     const weekKeys = new Set(
@@ -3698,6 +4049,47 @@ export function App() {
         ),
     [posts],
   );
+  const renderUpcomingSlots = (limit: number) => {
+    const items: { ch: Channel; dayKey: string; t: string }[] = [];
+    for (let off = 0; off < 7 && items.length < limit; off++) {
+      const dk = shiftDayKey(todayKey, off);
+      const dow = new Date(`${dk}T12:00:00Z`).getUTCDay();
+      for (const ch of channels) {
+        const cfg = ch.schedule.days.find((d) => d.day === dow);
+        if (!cfg?.enabled) continue;
+        for (const t of cfg.times) {
+          if (new Date(`${dk}T${t}:00+05:00`).getTime() <= Date.now()) continue;
+          items.push({ ch, dayKey: dk, t });
+          if (items.length >= limit) break;
+        }
+        if (items.length >= limit) break;
+      }
+    }
+    if (items.length === 0) {
+      return <p className="mt-3 text-sm text-zinc-500">No upcoming posting slots in the next 7 days — add posting times in a channel&apos;s Posting Schedule (Channels → gear).</p>;
+    }
+    return (
+      <ul className="mt-3 space-y-2">
+        {items.map(({ ch, dayKey, t }) => (
+          <li key={`up-${ch.id}-${dayKey}-${t}`}>
+            <button
+              type="button"
+              onClick={() => { openComposerAt(dayKey, Number(t.split(":")[0] ?? 9)); setSelected([ch.id]); }}
+              aria-label={`New post for ${ch.displayName || ch.handle} on ${dayKey} at ${t}`}
+              className="flex w-full items-center gap-3 rounded-xl border border-[#2b2b2b] bg-[#1b1b1b] px-4 py-3 text-left hover:bg-[#202020]"
+            >
+              <ChannelAvatar channel={ch} size={36} />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-sm font-semibold text-zinc-100">{ch.displayName || ch.handle}</span>
+                <span className="block text-xs text-zinc-500">{PLATFORM_META[ch.platform].label} · {slotLabel(t)} · {dayParts(dayKey).weekday} {dayParts(dayKey).dayNum} {dayParts(dayKey).monthShort}</span>
+              </span>
+              <span className="text-sm font-semibold text-[#a9dd8e]">+ New</span>
+            </button>
+          </li>
+        ))}
+      </ul>
+    );
+  };
   const homeTemplates = [
     {
       emoji: "🎬",
@@ -3724,22 +4116,22 @@ export function App() {
     {
       emoji: "⏱️",
       title: "Hook viewers in the first two seconds of a short video",
-      tip: "Open on the payoff, not the build-up: start mid-moment, put the question on screen straight away, and save the explanation for after the hook lands.",
+      tip: "Open on the payoff, not the build-up: start mid-moment, put the question on screen straight away, and save the explanation for after the hook lands. Most viewers decide in the first two seconds whether a short is worth their time, so the opening frame should already show the strangest, funniest or most surprising part of the clip. If your best moment sits at second 20, move it to second 0 and let the rest of the video explain how you got there.",
     },
     {
       emoji: "✍️",
       title: "One post, every channel: adapting a caption without rewriting it",
-      tip: "Write the core caption once, then trim it per platform — shorter and punchier for TikTok and X, fuller with context for YouTube and Facebook.",
+      tip: "Write the core caption once, then trim it per platform — shorter and punchier for TikTok and X, fuller with context for YouTube and Facebook. PostBoard now keeps a separate caption override per platform in the composer (Customize for each network), so the trimming happens where you write, not in a notes app. A good rule: the first line carries the hook everywhere; everything after it is platform-specific detail you can cut without losing the point.",
     },
     {
       emoji: "🗓️",
       title: "A simple weekly posting rhythm you can actually keep",
-      tip: "Pick two or three fixed slots a week per channel, queue posts into them with Next Available, and let the streak build instead of posting in bursts.",
+      tip: "Pick two or three fixed slots a week per channel, queue posts into them with Next Available, and let the streak build instead of posting in bursts. A rhythm your audience can predict beats a flood followed by silence: the algorithm sees consistency, and you stop making daily decisions about when to post. Set the slots once in each channel's Posting Schedule and let the queue do the rest.",
     },
     {
       emoji: "📊",
       title: "Reading your post numbers without guessing",
-      tip: "Compare like with like: same channel, same format, similar time of day. One viral outlier tells you less than four steady posts in a row.",
+      tip: "Compare like with like: same channel, same format, similar time of day. One viral outlier tells you less than four steady posts in a row. When a number moves, ask what else changed that week — a new slot, a different hook, a shorter caption — before crediting the topic alone. Insights keeps every figure it shows tied to a real published post, so the comparisons you make here are honest ones.",
     },
   ];
   const viewTitle =
@@ -3796,8 +4188,17 @@ export function App() {
 
   const previewMeta = PLATFORM_META[previewPlatform];
   const fullCaption = [content.trim(), hashtags.trim()].filter(Boolean).join("\n");
-  const captionCount = fullCaption.length;
+  const previewCaptionText = captionOverrides[previewPlatform]?.trim()
+    ? (captionOverrides[previewPlatform] as string)
+    : fullCaption;
+  const captionCount = previewCaptionText.length;
   const overLimit = captionCount > previewMeta.captionLimit;
+
+  useEffect(() => {
+    if (effectiveSelectedPlatforms.length > 0 && !effectiveSelectedPlatforms.includes(previewPlatform)) {
+      setPreviewPlatform(effectiveSelectedPlatforms[0] as Platform);
+    }
+  }, [effectiveSelectedPlatforms, previewPlatform]);
 
   const todayKey = pktTodayKey();
   const weekStartKey = sundayKeyOf(shiftDayKey(todayKey, weekOffset * 7));
@@ -3872,6 +4273,28 @@ export function App() {
         ? prev.filter((t) => t.toLowerCase() !== tag.toLowerCase())
         : [...prev, tag],
     );
+
+  // Buffer behaviour: opening a channel shows ONLY that channel's own
+  // calendar — both the single-channel filter and the Filter-by-channel
+  // selection are set to just this channel, in Week view.
+  const openChannelCalendar = (ch: Channel) => {
+    setChannelFilter(ch.id);
+    setFilterChannelIds([ch.id]);
+    setCalView("week");
+    setWeekOffset(0);
+    setMobileMenuOpen(false);
+    setView("calendar");
+  };
+  const clearChannelFocus = () => {
+    setChannelFilter(null);
+    setFilterChannelIds(null);
+  };
+  const handleChannelFilterChange = (ids: number[] | null) => {
+    setFilterChannelIds(ids);
+    if (ids && ids.length === 1) setChannelFilter(ids[0] ?? null);
+    else if (ids == null) setChannelFilter(null);
+  };
+  const focusedChannel = channelFilter != null ? channels.find((c) => c.id === channelFilter) ?? null : null;
 
   const doLogout = async () => {
     const tok = sessionToken;
@@ -3983,11 +4406,8 @@ export function App() {
                     <button
                       key={ch.id}
                       type="button"
-                      onClick={() => {
-                        setChannelFilter(isActive ? null : ch.id);
-                        setView("calendar");
-                      }}
-                      aria-label={`Show ${ch.displayName || ch.handle} (${meta.label}) in the calendar`}
+                      onClick={() => openChannelCalendar(ch)}
+                      aria-label={`Open the ${ch.displayName || ch.handle} (${meta.label}) calendar`}
                       aria-pressed={isActive}
                       data-tip={`${ch.displayName || ch.handle} · ${meta.label}`}
                       className={`tip relative rounded-xl ${isActive ? "ring-2 ring-[#a9dd8e]" : ""}`}
@@ -4126,7 +4546,6 @@ export function App() {
             </p>
             {(
               [
-                { icon: "queue", label: "Queue", target: "queue" as View, active: view === "queue" },
                 { icon: "library", label: "Library", target: "library" as View, active: view === "library" },
                 { icon: "channels", label: "Channels & Groups", target: "channels" as View, active: view === "channels" },
               ] as const
@@ -4176,10 +4595,7 @@ export function App() {
                     <button
                       key={ch.id}
                       type="button"
-                      onClick={() => {
-                        setChannelFilter(isActive ? null : ch.id);
-                        setView("calendar");
-                      }}
+                      onClick={() => openChannelCalendar(ch)}
                       aria-pressed={isActive}
                       aria-label={`Show ${ch.displayName || ch.handle} (${meta.label}) in the calendar`}
                       className={`flex w-full items-center gap-2.5 rounded-lg px-1.5 py-1.5 text-left ${
@@ -4568,7 +4984,7 @@ export function App() {
                 <div className="flex items-center gap-2 overflow-x-auto px-4 pb-1 pt-2">
                   <button
                     type="button"
-                    onClick={() => setChannelFilter(null)}
+                    onClick={clearChannelFocus}
                     aria-label="Show all channels in the calendar"
                     className={`flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-xs font-semibold ${
                       channelFilter == null ? "border-[#a9dd8e] text-[#a9dd8e]" : "border-[#3a3a3a] text-zinc-400"
@@ -4581,10 +4997,7 @@ export function App() {
                       <RailAvatar
                         channel={ch}
                         active={channelFilter === ch.id}
-                        onClick={() => {
-                          setChannelFilter(channelFilter === ch.id ? null : ch.id);
-                          setView("calendar");
-                        }}
+                        onClick={() => openChannelCalendar(ch)}
                       />
                     </span>
                   ))}
@@ -4600,7 +5013,7 @@ export function App() {
               ) : null}
               {showMobileFilters ? (
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 pb-1 pt-2">
-                  <ChannelFilterMenu channels={channels} groups={groups} selectedIds={filterChannelIds} onChange={setFilterChannelIds} />
+                  <ChannelFilterMenu channels={channels} groups={groups} selectedIds={filterChannelIds} onChange={handleChannelFilterChange} />
                   <MenuSelect
                     value={postFilter}
                     onChange={setPostFilter}
@@ -4616,6 +5029,22 @@ export function App() {
                   <MenuSelect value="karachi" onChange={() => undefined} ariaLabel="Timezone" options={[{ value: "karachi", label: "Karachi" }]} />
                 </div>
               ) : null}
+            </div>
+          ) : null}
+
+          {view === "calendar" && focusedChannel ? (
+            <div className="flex flex-wrap items-center gap-2 border-b border-[#2b2b2b] bg-[#1b1b1b] px-4 py-2.5 sm:px-6">
+              <ChannelAvatar channel={focusedChannel} size={28} />
+              <p className="text-sm text-zinc-200">
+                <strong className="text-zinc-50">{focusedChannel.displayName || focusedChannel.handle}</strong>
+                {" · "}{PLATFORM_META[focusedChannel.platform].label} calendar — showing only this channel&apos;s posts
+              </p>
+              <span className="ml-auto flex flex-wrap gap-1.5">
+                <button type="button" onClick={() => setView("queue")} className="min-h-8 rounded-lg border border-[#3a3a3a] px-2.5 text-xs font-semibold text-zinc-100 hover:bg-white/5">Queue</button>
+                <button type="button" onClick={() => setView("community")} className="min-h-8 rounded-lg border border-[#3a3a3a] px-2.5 text-xs font-semibold text-zinc-100 hover:bg-white/5">Community</button>
+                <button type="button" onClick={() => setView("insights")} className="min-h-8 rounded-lg border border-[#3a3a3a] px-2.5 text-xs font-semibold text-zinc-100 hover:bg-white/5">Insights</button>
+                <button type="button" onClick={clearChannelFocus} className="min-h-8 rounded-lg px-2.5 text-xs font-semibold text-[#a9dd8e] hover:underline">Show all channels</button>
+              </span>
             </div>
           ) : null}
 
@@ -4706,7 +5135,7 @@ export function App() {
                   channels={channels}
                   groups={groups}
                   selectedIds={filterChannelIds}
-                  onChange={setFilterChannelIds}
+                  onChange={handleChannelFilterChange}
                 />
                 <MenuSelect
                   value={postFilter}
@@ -4820,9 +5249,10 @@ export function App() {
                     in your channels' posting slots, and check results under Insights. A channel
                     showing a warning is not connected — connect it from the Channels page and PostBoard will check it for real.
                   </p>
-                  <span className="mt-2 flex gap-2">
+                  <span className="mt-2 flex flex-wrap gap-2">
                     <button type="button" onClick={() => setView("channels")} className="min-h-8 rounded-lg border border-[#3a3a3a] px-3 text-sm font-semibold">Channels</button>
                     <button type="button" onClick={() => setView("insights")} className="min-h-8 rounded-lg border border-[#3a3a3a] px-3 text-sm font-semibold">Insights</button>
+                    <button type="button" onClick={() => setView("help")} className="min-h-8 rounded-lg border border-[#3a3a3a] px-3 text-sm font-semibold text-[#a9dd8e]">Open Help Center</button>
                   </span>
                 </div>
               ) : null}
@@ -4900,7 +5330,7 @@ export function App() {
                       totalGoalPerWeek === 0 ? (
                         <>
                           No goals yet ·{" "}
-                          <button type="button" onClick={() => setView("channels")} className="underline decoration-zinc-500 underline-offset-4 hover:text-white">
+                          <button type="button" onClick={() => { setGoalDrafts(Object.fromEntries(channels.map((c) => [c.id, c.schedule.goalPerWeek ? String(c.schedule.goalPerWeek) : ""]))); setGoalsOpen(true); }} className="underline decoration-zinc-500 underline-offset-4 hover:text-white">
                             Set goals
                           </button>
                         </>
@@ -4911,7 +5341,7 @@ export function App() {
                   {
                     gauge: 0,
                     label: "Comment Score",
-                    sub: <span>Same as last week</span>,
+                    sub: <span>No comments yet — this score is the share of comments you reply to, so it grows as you answer people.</span>,
                   },
                 ].map((seg) => (
                   <div key={seg.label}>
@@ -5062,7 +5492,7 @@ export function App() {
                 <h2 className="font-display text-lg font-bold text-zinc-100">Templates</h2>
                 <button
                   type="button"
-                  onClick={openComposer}
+                  onClick={() => { setCreateTabSeed("templates"); setView("create"); }}
                   className="ml-auto min-h-8 text-sm font-medium text-zinc-300 hover:text-white"
                 >
                   View All ›
@@ -5095,11 +5525,11 @@ export function App() {
                 <h2 className="font-display text-lg font-bold text-zinc-100">From the Blog</h2>
                 <button
                   type="button"
-                  onClick={() => setHomeArticle(homeArticle === null ? 0 : null)}
-                  aria-expanded={homeArticle !== null}
+                  onClick={() => setHomeShowAll((v) => !v)}
+                  aria-expanded={homeShowAll}
                   className="ml-auto min-h-8 text-sm font-medium text-zinc-300 hover:text-white"
                 >
-                  View All Articles ›
+                  {homeShowAll ? "Hide Articles" : "View All Articles ›"}
                 </button>
               </div>
               <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
@@ -5132,7 +5562,16 @@ export function App() {
                   </button>
                 ))}
               </div>
-              {homeArticle !== null ? (
+              {homeShowAll ? (
+                <div className="mt-3 space-y-3">
+                  {homeArticles.map((a) => (
+                    <article key={a.title} className="rounded-2xl border border-[#2b2b2b] bg-[#1b1b1b] px-5 py-4">
+                      <p className="font-display text-base font-bold text-zinc-100">{a.emoji} {a.title}</p>
+                      <p className="mt-1.5 text-sm leading-relaxed text-zinc-300">{a.tip}</p>
+                    </article>
+                  ))}
+                </div>
+              ) : homeArticle !== null ? (
                 <div className="mt-3 rounded-2xl border border-[#2b2b2b] bg-[#1b1b1b] px-5 py-4">
                   <p className="font-display text-base font-bold text-zinc-100">
                     {homeArticles[homeArticle]?.title}
@@ -5147,8 +5586,13 @@ export function App() {
             <section aria-label="Queue">
               <h1 className="font-display text-2xl font-black tracking-tight">Queue</h1>
               <p className="mt-1 text-sm text-[var(--dim)]">
-                Everything waiting to go out, soonest first. Times in PKT. Queued posts are sent automatically when their time arrives.
+                Everything waiting to go out, soonest first. Times in PKT (Asia/Karachi). Queued posts are sent automatically when their time arrives.
               </p>
+              <span className="mt-3 flex flex-wrap gap-1.5" aria-label="More post lists">
+                {(["drafts", "scheduled", "sent"] as const).map((t) => (
+                  <button key={t} type="button" onClick={() => { setListTab(t); setView("published"); }} className="min-h-9 rounded-full border border-[#3a3a3a] px-3.5 text-sm font-semibold capitalize text-zinc-100 hover:bg-white/5">{t}</button>
+                ))}
+              </span>
               {queuePosts.length === 0 ? (
                 <div className="mt-4">
                   <p className="text-sm text-[var(--dim)]">Nothing in the queue. Today&apos;s posting slots:</p>
@@ -5156,7 +5600,7 @@ export function App() {
                     {channels.flatMap((ch) => {
                       const todayDow = new Date(`${todayKey}T12:00:00Z`).getUTCDay();
                       const dayCfg = ch.schedule.days.find((d) => d.day === todayDow);
-                      const times = dayCfg?.enabled ? dayCfg.times : [];
+                      const times = dayCfg?.enabled ? dayCfg.times.filter((t) => new Date(`${todayKey}T${t}:00+05:00`).getTime() > Date.now()) : [];
                       return times.map((t) => (
                         <li key={`q-${ch.id}-${t}`}>
                           <button
@@ -5178,7 +5622,13 @@ export function App() {
                       ));
                     })}
                   </ul>
-                  <button type="button" onClick={() => setView("channels")} className="mt-3 min-h-9 text-sm font-semibold text-[#a9dd8e] hover:underline">+ More Recommended Times</button>
+                  {channels.some((c) => !c.schedule.days.some((d) => d.enabled && d.times.length > 0)) ? (
+                    <p className="mt-3 text-xs leading-relaxed text-zinc-500">
+                      No slots for {channels.filter((c) => !c.schedule.days.some((d) => d.enabled && d.times.length > 0)).map((c) => `${c.displayName || c.handle} (${PLATFORM_META[c.platform].label})`).join(", ")} — those channels have no posting times set, so nothing is queued for them automatically. Add times in Channels → the channel&apos;s gear → Posting Schedule.
+                    </p>
+                  ) : null}
+                  <button type="button" onClick={() => setShowAllSlots((v) => !v)} aria-expanded={showAllSlots} className="mt-3 min-h-9 text-sm font-semibold text-[#a9dd8e] hover:underline">{showAllSlots ? "Hide Recommended Times" : "+ More Recommended Times"}</button>
+                  {showAllSlots ? renderUpcomingSlots(14) : null}
                 </div>
               ) : (
                 <ul className="mt-4 space-y-3">
@@ -5217,13 +5667,15 @@ export function App() {
             )
           ) : view === "create" ? (
             <CreateView
+              key={createTabSeed}
+              initialTab={createTabSeed}
               onUseTemplate={(text) => { resetComposer(); setContent(text); setComposerOpen(true); }}
               onNewPost={openComposer}
             />
           ) : view === "community" ? (
-            <CommunityView posts={posts} channels={channels} onGoChannels={() => setView("channels")} />
+            <CommunityView posts={posts} channels={channels} focusChannelId={channelFilter} onRefresh={invalidate} onGoChannels={() => setView("channels")} />
           ) : view === "insights" ? (
-            <InsightsFull posts={posts} channels={channels} stats={stats} />
+            <InsightsFull posts={posts} channels={channels} stats={stats} focusChannelId={channelFilter} />
           ) : false ? (
             <section aria-label="Insights">
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
@@ -5280,6 +5732,7 @@ export function App() {
               groups={groups}
               invalidate={invalidate}
               onConnectChannel={() => openConnect()}
+              onViewCalendar={openChannelCalendar}
             />
           ) : view === "profile" ? (
             profile ? (
@@ -5298,6 +5751,14 @@ export function App() {
               posts={posts}
               betaOn={betaOn}
               onToggleBeta={setBetaOn}
+              profile={profile}
+              onAccountDeleted={() => {
+                storeSessionToken(null);
+                setSessionToken(null);
+                setProfileOverride(null);
+                queryClient.removeQueries();
+              }}
+              onViewCalendar={openChannelCalendar}
               onSaveOrg={(name, mail) => {
                 setOrgName(name);
                 setAccountEmail(mail);
@@ -5318,7 +5779,7 @@ export function App() {
           ) : view === "api" ? (
             <ApiView />
           ) : view === "apps" ? (
-            <AppsView channels={channels} onGo={goOrgView} />
+            <AppsView channels={channels} onGo={goOrgView} onViewCalendar={openChannelCalendar} />
           ) : view === "beta" ? (
             <BetaView betaOn={betaOn} onToggle={setBetaOn} />
           ) : view === "refer" ? (
@@ -5343,6 +5804,7 @@ export function App() {
                   [
                     { key: "queue", label: "Queue" },
                     { key: "drafts", label: "Drafts" },
+                    { key: "scheduled", label: "Scheduled" },
                     { key: "approvals", label: "Approvals" },
                     { key: "sent", label: "Sent" },
                   ] as const
@@ -5403,7 +5865,7 @@ export function App() {
                       {channels.flatMap((ch) => {
                         const todayDow = new Date(`${todayKey}T12:00:00Z`).getUTCDay();
                         const dayCfg = ch.schedule.days.find((d) => d.day === todayDow);
-                        const times = dayCfg?.enabled ? dayCfg.times : [];
+                        const times = dayCfg?.enabled ? dayCfg.times.filter((t) => new Date(`${todayKey}T${t}:00+05:00`).getTime() > Date.now()) : [];
                         return times.map((t) => (
                           <li key={`${ch.id}-${t}`}>
                             <button
@@ -5426,13 +5888,20 @@ export function App() {
                       })}
                     </ul>
                   ) : null}
+                  {channels.some((c) => !c.schedule.days.some((d) => d.enabled && d.times.length > 0)) ? (
+                    <p className="mt-3 text-xs leading-relaxed text-zinc-500">
+                      No slots for {channels.filter((c) => !c.schedule.days.some((d) => d.enabled && d.times.length > 0)).map((c) => `${c.displayName || c.handle} (${PLATFORM_META[c.platform].label})`).join(", ")} — those channels have no posting times set, so nothing is queued for them automatically. Add times in Channels → the channel&apos;s gear → Posting Schedule.
+                    </p>
+                  ) : null}
                   <button
                     type="button"
-                    onClick={() => setView("channels")}
+                    onClick={() => setShowAllSlots((v) => !v)}
+                    aria-expanded={showAllSlots}
                     className="mt-3 min-h-9 text-sm font-semibold text-[#a9dd8e] hover:underline"
                   >
-                    + More Recommended Times
+                    {showAllSlots ? "Hide Recommended Times" : "+ More Recommended Times"}
                   </button>
+                  {showAllSlots ? renderUpcomingSlots(14) : null}
                   <span className="block">
                     <button
                       type="button"
@@ -5491,7 +5960,9 @@ export function App() {
                   text={
                     listTab === "drafts"
                       ? "No drafts yet. Save a post as a draft and it will wait here."
-                      : "Nothing in the queue. Create a post and add it here."
+                      : listTab === "scheduled"
+                        ? "Nothing scheduled yet. Give a post a date and time in the composer and it will wait here until it goes out."
+                        : "Nothing in the queue. Create a post and add it here."
                   }
                   actionLabel="+ New Post"
                   onAction={openComposer}
@@ -5577,7 +6048,6 @@ export function App() {
                       { icon: "publish", label: "Publish", target: "calendar" as View, active: view === "calendar" || view === "queue", badge: String(publishCount) },
                       { icon: "community", label: "Community", target: "community" as View, active: view === "community", badge: undefined },
                       { icon: "insights", label: "Insights", target: "insights" as View, active: view === "insights", badge: undefined },
-                      { icon: "queue", label: "Queue", target: "queue" as View, active: view === "queue", badge: undefined },
                       { icon: "library", label: "Library", target: "library" as View, active: view === "library", badge: undefined },
                     ] as const
                   ).map((item) => (
@@ -5651,11 +6121,7 @@ export function App() {
                           <button
                             key={ch.id}
                             type="button"
-                            onClick={() => {
-                              setMobileMenuOpen(false);
-                              setChannelFilter(channelFilter === ch.id ? null : ch.id);
-                              setView("calendar");
-                            }}
+                            onClick={() => openChannelCalendar(ch)}
                             aria-label={`Show ${ch.displayName || ch.handle} (${meta.label}) in the calendar`}
                             className="flex w-full items-center gap-3 rounded-lg px-1 py-2 text-left hover:bg-white/5"
                           >
@@ -5828,6 +6294,7 @@ export function App() {
           {connectModalOpen ? (
             <ConnectChannelModal
               channelCount={channels.length}
+              connectedCount={channels.filter((c) => c.connected).length}
               initialKey={connectInitialKey}
               onClose={() => setConnectModalOpen(false)}
             />
@@ -5864,6 +6331,54 @@ export function App() {
             </div>
           ) : null}
 
+          {goalsOpen ? (
+            <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/70 p-4" role="dialog" aria-modal="true" aria-label="Posting goals">
+              <div className="max-h-[85vh] w-full max-w-md overflow-y-auto rounded-2xl bg-[#262626] p-5 shadow-2xl ring-1 ring-white/10">
+                <p className="font-display text-base font-bold text-zinc-100">Posting goals</p>
+                <p className="mt-1 text-sm leading-relaxed text-zinc-400">How many posts a week you aim for on each channel. Goals drive the Posting Goals score on Home.</p>
+                <ul className="mt-4 space-y-3">
+                  {channels.map((ch) => (
+                    <li key={ch.id} className="flex flex-wrap items-center gap-2">
+                      <ChannelAvatar channel={ch} size={32} />
+                      <span className="min-w-0 flex-1 text-sm font-medium text-zinc-100">{ch.displayName || ch.handle} <span className="text-zinc-500">· {PLATFORM_META[ch.platform].label}</span></span>
+                      <MenuSelect
+                        value={goalDrafts[ch.id] ?? ""}
+                        onChange={(v) => setGoalDrafts((prev) => ({ ...prev, [ch.id]: v }))}
+                        ariaLabel={`Weekly posting goal for ${ch.displayName || ch.handle}`}
+                        variant="box"
+                        options={[{ value: "", label: "No goal" }, ...Array.from({ length: 14 }, (_, i) => ({ value: String(i + 1), label: `${i + 1} / week` }))]}
+                      />
+                      <button
+                        type="button"
+                        disabled={goalMut.isPending}
+                        onClick={() => goalMut.mutate({ channelId: ch.id, timezone: ch.schedule.timezone, goalPerWeek: goalDrafts[ch.id] ? Number(goalDrafts[ch.id]) : null, days: ch.schedule.days })}
+                        className="min-h-9 rounded-lg bg-[#a9dd8e] px-3 text-sm font-bold text-[#14240c] disabled:opacity-50"
+                      >
+                        Save
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+                {channels.length === 0 ? <p className="mt-3 text-sm text-zinc-500">No channels yet — connect one first, then set its goal.</p> : null}
+                <button type="button" onClick={() => setGoalsOpen(false)} className="mt-5 min-h-10 rounded-lg border border-[#3a3a3a] px-4 text-sm font-semibold text-zinc-100">Done</button>
+              </div>
+            </div>
+          ) : null}
+
+          {discardOpen && composerOpen ? (
+            <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/70 p-4" role="alertdialog" aria-modal="true" aria-label="Discard this post?">
+              <div className="w-full max-w-sm rounded-2xl bg-[#262626] p-5 shadow-2xl ring-1 ring-white/10">
+                <p className="font-display text-base font-bold text-zinc-100">Discard this post?</p>
+                <p className="mt-1.5 text-sm leading-relaxed text-zinc-400">Your words are kept as a draft on this device, so you can pick them up again from Create Post — or save the post as a real draft now.</p>
+                <span className="mt-4 flex flex-wrap gap-2">
+                  <button type="button" onClick={() => { setDiscardOpen(false); submit("draft"); }} className="min-h-10 rounded-lg bg-[#a9dd8e] px-4 text-sm font-bold text-[#14240c]">Save draft</button>
+                  <button type="button" onClick={() => { setDiscardOpen(false); resetComposer(); setComposerOpen(false); }} className="min-h-10 rounded-lg px-3 text-sm font-semibold text-red-400">Discard</button>
+                  <button type="button" onClick={() => setDiscardOpen(false)} className="ml-auto min-h-10 rounded-lg border border-[#3a3a3a] px-3 text-sm font-semibold text-zinc-100">Keep editing</button>
+                </span>
+              </div>
+            </div>
+          ) : null}
+
           {composerOpen ? (
             <div
               className="fixed inset-0 z-50 flex items-stretch justify-center bg-black/70 p-2 sm:p-4"
@@ -5880,7 +6395,7 @@ export function App() {
                 <div className="flex flex-wrap items-center gap-2 border-b border-[#2b2b2b] px-4 py-3 sm:px-5">
                   <button
                     type="button"
-                    onClick={() => setComposerOpen(false)}
+                    onClick={requestCloseComposer}
                     aria-label="Back to previous step"
                     className="flex h-9 w-9 items-center justify-center rounded-lg text-zinc-300 hover:bg-white/5"
                   >
@@ -5955,7 +6470,7 @@ export function App() {
                               className="block min-h-10 w-full rounded-lg px-2.5 py-2 text-left hover:bg-white/5"
                             >
                               <span className="block text-sm font-semibold text-zinc-100">{t.label}</span>
-                              <span className="block truncate text-xs text-zinc-400">{t.text}</span>
+                              <span className="block text-xs leading-relaxed text-zinc-400">{t.text}</span>
                             </button>
                           ))}
                         </span>
@@ -5993,7 +6508,7 @@ export function App() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setComposerOpen(false)}
+                      onClick={requestCloseComposer}
                       aria-label="Close composer"
                       className="flex h-9 w-9 items-center justify-center rounded-lg text-zinc-300 hover:bg-white/5"
                     >
@@ -6003,8 +6518,8 @@ export function App() {
                 </div>
 
                 {/* Modal body */}
-                <div className="flex min-h-0 flex-1 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden">
-                  <div className="flex-1 space-y-4 p-4 sm:p-6 lg:overflow-y-auto">
+                <div className="flex min-h-0 flex-1 flex-col overflow-y-auto md:flex-row md:overflow-hidden">
+                  <div className="flex-1 space-y-4 p-4 sm:p-6 md:overflow-y-auto">
                     {/* Selected channels row + channel picker panel */}
                     <div ref={pickerRef} className="relative">
                     <div className="flex flex-wrap items-center gap-2">
@@ -6130,7 +6645,7 @@ export function App() {
                               );
                             }
                             return sections.map((section) => {
-                              const ids = section.items.map((c) => c.id);
+                              const ids = section.items.filter((c) => c.connected).map((c) => c.id);
                               const allOn = ids.every((id) => selected.includes(id));
                               return (
                                 <div key={section.key} className="pt-1">
@@ -6164,14 +6679,18 @@ export function App() {
                                         type="button"
                                         role="checkbox"
                                         aria-checked={on}
-                                        aria-label={`Post to ${meta.label} ${ch.displayName || ch.handle}`}
-                                        onClick={() =>
+                                        aria-label={ch.connected ? `Post to ${meta.label} ${ch.displayName || ch.handle}` : `${meta.label} ${ch.displayName || ch.handle} is not connected — activate to reconnect`}
+                                        onClick={() => {
+                                          if (!ch.connected) {
+                                            reconnectMut.mutate({ id: ch.id });
+                                            return;
+                                          }
                                           setSelected((prev) =>
                                             on
                                               ? prev.filter((id) => id !== ch.id)
                                               : [...prev, ch.id],
-                                          )
-                                        }
+                                          );
+                                        }}
                                         className={`flex min-h-10 w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left ${
                                           on ? "bg-[#333333]" : "hover:bg-white/5"
                                         }`}
@@ -6201,16 +6720,22 @@ export function App() {
                                             {ch.connected ? "" : " · not connected"}
                                           </span>
                                         </span>
-                                        <span
-                                          aria-hidden
-                                          className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-sm font-black ${
-                                            on
-                                              ? "bg-[#a9dd8e] text-[#14240c]"
-                                              : "border border-[#4a4a4a] text-transparent"
-                                          }`}
-                                        >
-                                          ✓
-                                        </span>
+                                        {ch.connected ? (
+                                          <span
+                                            aria-hidden
+                                            className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-sm font-black ${
+                                              on
+                                                ? "bg-[#a9dd8e] text-[#14240c]"
+                                                : "border border-[#4a4a4a] text-transparent"
+                                            }`}
+                                          >
+                                            ✓
+                                          </span>
+                                        ) : (
+                                          <span className="shrink-0 rounded-md border border-[#a9dd8e] px-2 py-1 text-xs font-bold text-[#a9dd8e]">
+                                            {reconnectMut.isPending ? "Checking…" : "Reconnect"}
+                                          </span>
+                                        )}
                                       </button>
                                     );
                                   })}
@@ -6350,6 +6875,12 @@ export function App() {
                           </button>
                           <span className="text-xs text-zinc-500">Pro tip: give the AI the hook first — it writes tighter captions when it knows the payoff.</span>
                         </span>
+                        {aiError ? (
+                          <p role="alert" className="mt-3 rounded-lg bg-[#3a2320] px-3 py-2 text-sm font-medium text-[#f3c1b6]">{aiError}</p>
+                        ) : null}
+                        {aiNote ? (
+                          <p className="mt-3 text-sm text-[#a9dd8e]">{aiNote}</p>
+                        ) : null}
                       </div>
                     ) : null}
 
@@ -6464,7 +6995,8 @@ export function App() {
                               More integrations
                             </button>
                             {integrationsOpen ? (
-                              <span role="menu" aria-label="More integrations" className={`absolute bottom-full right-0 z-30 mb-1 block w-60 ${DD_PANEL}`}>
+                              <span role="menu" aria-label="More integrations" className={`absolute bottom-full right-0 z-30 mb-1 block w-72 ${DD_PANEL}`}>
+                                <span className="block px-2.5 pb-1 pt-2 text-xs leading-relaxed text-zinc-500">Manual import only — PostBoard doesn&apos;t connect to these services. Download the file there, then drop it into the composer; PostBoard keeps its own copy.</span>
                                 {["Canva", "Dropbox", "Google Drive", "Google Photos", "OneDrive", "Unsplash", "Import from URL"].map((name) => (
                                   <button
                                     key={name}
@@ -6489,7 +7021,8 @@ export function App() {
                           </span>
                           <button
                             type="button"
-                            onClick={() => { setShowHashtags(true); setMediaNote("Hashtag Manager: edit this post's hashtags in the hashtags field — use the # button above to show or hide it."); }}
+                            onClick={() => { setShowHashtags(true); setHashtagMgrOpen((v) => !v); }}
+                            aria-expanded={hashtagMgrOpen}
                             className="flex min-h-9 items-center gap-1.5 rounded-lg px-2.5 text-sm font-medium text-zinc-300 hover:bg-white/5"
                           >
                             Hashtag Manager
@@ -6537,6 +7070,37 @@ export function App() {
 
                     {mediaNote ? (
                       <p className="rounded-lg bg-[#262626] px-3 py-2 text-sm text-zinc-300">{mediaNote}</p>
+                    ) : null}
+                    {hashtagMgrOpen ? (
+                      <div className="rounded-xl border border-[#2b2b2b] bg-[#262626] p-4">
+                        <p className="text-sm font-bold text-zinc-100">Hashtag Manager</p>
+                        <p className="mt-0.5 text-xs text-zinc-500">Hashtags on this post — tap × to remove one, or add your own.</p>
+                        <span className="mt-2 flex flex-wrap gap-1.5">
+                          {parseTagNames(hashtags).length === 0 ? (
+                            <span className="text-sm text-zinc-500">No hashtags yet.</span>
+                          ) : parseTagNames(hashtags).map((t) => (
+                            <span key={t} className="flex items-center gap-1 rounded-full bg-[#2e4423] py-1 pl-2.5 pr-1.5 text-xs font-medium text-[#c9ecb2]">
+                              #{t}
+                              <button type="button" onClick={() => setHashtags(parseTagNames(hashtags).filter((x) => x.toLowerCase() !== t.toLowerCase()).map((x) => `#${x}`).join(" "))} aria-label={`Remove hashtag ${t}`} className="flex h-5 w-5 items-center justify-center rounded-full hover:bg-white/10">×</button>
+                            </span>
+                          ))}
+                        </span>
+                        <form className="mt-3 flex gap-2" onSubmit={(e) => { e.preventDefault(); const t = newHashtag.trim().replace(/^#+/, "").replace(/\s+/g, ""); if (!t) return; const cur = parseTagNames(hashtags); if (!cur.some((x) => x.toLowerCase() === t.toLowerCase())) setHashtags([...cur, t].map((x) => `#${x}`).join(" ")); setNewHashtag(""); setShowHashtags(true); }}>
+                          <label className="sr-only" htmlFor="new-hashtag">New hashtag</label>
+                          <input id="new-hashtag" value={newHashtag} onChange={(e) => setNewHashtag(e.target.value)} maxLength={60} placeholder="Add a hashtag" className="min-h-9 min-w-0 flex-1 rounded-lg border border-[#3a3a3a] bg-[#1e1e1e] px-3 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-[#a9dd8e] focus:outline-none" />
+                          <button type="submit" className="min-h-9 rounded-lg bg-[#a9dd8e] px-3 text-sm font-bold text-[#14240c]">Add</button>
+                        </form>
+                        {allTags.filter((t) => !parseTagNames(hashtags).some((x) => x.toLowerCase() === t.toLowerCase())).length > 0 ? (
+                          <>
+                            <p className="mt-3 text-xs font-semibold text-zinc-400">Used on other posts — tap to add</p>
+                            <span className="mt-1.5 flex flex-wrap gap-1.5">
+                              {allTags.filter((t) => !parseTagNames(hashtags).some((x) => x.toLowerCase() === t.toLowerCase())).map((t) => (
+                                <button key={t} type="button" onClick={() => { setHashtags([...parseTagNames(hashtags), t].map((x) => `#${x}`).join(" ")); setShowHashtags(true); }} className="min-h-8 rounded-full border border-[#3a3a3a] px-2.5 text-xs font-medium text-zinc-200 hover:bg-white/5">#{t}</button>
+                              ))}
+                            </span>
+                          </>
+                        ) : null}
+                      </div>
                     ) : null}
                     {shortenLinks && linkUrl.trim() ? (
                       <p className="text-xs text-zinc-500">Link shortening is on — links are shortened when the post goes out.</p>
@@ -6601,6 +7165,34 @@ export function App() {
                         </button>
                         {customizeOpen ? (
                           <div className="space-y-3">
+                            {effectiveSelectedPlatforms.map((p) => {
+                              const meta = PLATFORM_META[p];
+                              const override = captionOverrides[p] ?? "";
+                              const effective = override.trim() ? override : fullCaption;
+                              return (
+                                <div key={p} className="rounded-xl border border-[#2b2b2b] bg-[#262626] p-4">
+                                  <label className="block">
+                                    <span className="flex items-center gap-2 text-sm font-bold text-zinc-100">
+                                      <BrandBadge k={p} size={24} />
+                                      {meta.label} caption
+                                      <span className="text-xs font-normal text-zinc-500">optional — only for {meta.label}</span>
+                                    </span>
+                                    <textarea
+                                      value={override}
+                                      onChange={(e) => setCaptionOverrides((prev) => ({ ...prev, [p]: e.target.value }))}
+                                      rows={3}
+                                      maxLength={meta.captionLimit}
+                                      placeholder={`Leave blank to use the main caption on ${meta.label}`}
+                                      aria-label={`Caption override for ${meta.label}`}
+                                      className="mt-2 w-full rounded-lg border border-[#3a3a3a] bg-[#1e1e1e] px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-[#a9dd8e] focus:outline-none"
+                                    />
+                                  </label>
+                                  <p className={`mt-1.5 text-xs ${effective.length > meta.captionLimit ? "font-bold text-red-400" : "text-zinc-500"}`}>
+                                    {effective.length}/{meta.captionLimit} characters · {override.trim() ? `custom caption for ${meta.label}` : "using the main caption"}
+                                  </p>
+                                </div>
+                              );
+                            })}
                             {effectiveSelectedPlatforms.includes("instagram") ? (
                               <div className="rounded-xl border border-[#2b2b2b] bg-[#262626] p-4">
                                 <p className="flex items-center gap-2 text-sm font-bold text-zinc-100">
@@ -6676,7 +7268,7 @@ export function App() {
                       </p>
                     ) : null}
                     <p className="text-xs leading-relaxed text-zinc-500">
-                      Post now sends the post to Muse, which publishes it through your connected
+                      Post now sends the post out through PostBoard publishing, through your connected
                       accounts and reports back here per channel. Channels marked “not connected”
                       will come back as failed with the reason until you connect them.
                     </p>
@@ -6684,7 +7276,7 @@ export function App() {
 
                   {/* Previews panel */}
                   {previewOpen ? (
-                    <div className="w-full shrink-0 border-t border-[#2b2b2b] bg-[#191919] p-5 lg:w-[340px] lg:overflow-y-auto lg:border-l lg:border-t-0">
+                    <div className="w-full shrink-0 border-t border-[#2b2b2b] bg-[#191919] p-5 md:w-[320px] md:overflow-y-auto md:border-l md:border-t-0">
                       <p className="flex items-center gap-2 text-[15px] font-semibold">
                         Post Previews
                         <span
@@ -6713,10 +7305,10 @@ export function App() {
                       ) : (
                         <>
                           <div className="mt-3 flex flex-wrap gap-1" role="tablist" aria-label="Platform preview">
-                            {(effectiveSelectedPlatforms.length > 0
-                              ? effectiveSelectedPlatforms
-                              : (["youtube", "instagram", "tiktok", "facebook", "threads"] as Platform[])
-                            ).map((p) => (
+                            {effectiveSelectedPlatforms.length === 0 ? (
+                              <p className="text-xs text-zinc-500">Pick at least one channel above to see a per-platform preview.</p>
+                            ) : null}
+                            {effectiveSelectedPlatforms.map((p) => (
                               <button
                                 key={p}
                                 type="button"
@@ -6786,11 +7378,11 @@ export function App() {
                                 {previewMeta.captionName} on {previewMeta.label}
                               </dt>
                               <dd className="mt-0.5 whitespace-pre-wrap break-words text-zinc-100">
-                                {fullCaption ? (
+                                {previewCaptionText ? (
                                   overLimit ? (
-                                    fullCaption.slice(0, previewMeta.captionLimit) + "…"
+                                    previewCaptionText.slice(0, previewMeta.captionLimit) + "…"
                                   ) : (
-                                    fullCaption
+                                    previewCaptionText
                                   )
                                 ) : (
                                   <span className="text-zinc-500">Nothing written yet</span>
@@ -6830,13 +7422,19 @@ export function App() {
                   </button>
                   <span className="ml-auto flex flex-wrap items-center gap-2">
                     {schedMode === "schedule" ? (
-                      <input
-                        type="datetime-local"
-                        value={scheduleInput}
-                        onChange={(e) => setScheduleInput(e.target.value)}
-                        aria-label="Schedule date and time in PKT"
-                        className="min-h-10 rounded-lg border border-[#3a3a3a] bg-[#262626] px-2.5 py-1.5 text-sm text-zinc-100 [color-scheme:dark]"
-                      />
+                      <label className="flex flex-col gap-1">
+                        <span className="text-xs font-semibold text-zinc-400">Date &amp; time (Asia/Karachi)</span>
+                        <input
+                          type="datetime-local"
+                          value={scheduleInput}
+                          onChange={(e) => setScheduleInput(e.target.value)}
+                          aria-label="Schedule date and time in Asia/Karachi"
+                          className="min-h-10 rounded-lg border border-[#3a3a3a] bg-[#262626] px-2.5 py-1.5 text-sm text-zinc-100 [color-scheme:dark]"
+                        />
+                      </label>
+                    ) : null}
+                    {schedMode === "queue" ? (
+                      <p className="w-full text-xs leading-relaxed text-zinc-500">Next Available → Add to Queue: PostBoard places this post in the earliest free posting slot across your picked channels&apos; schedules and sends it automatically when that slot arrives.</p>
                     ) : null}
                     <span ref={schedMenuRef} className="relative">
                       <button
@@ -7486,6 +8084,19 @@ function WeekCalendarView({
                     >
                       +
                     </button>
+                    {key === todayKey ? (() => {
+                      const parts = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Karachi", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(new Date());
+                      const hh = Number(parts.find((x) => x.type === "hour")?.value ?? 0);
+                      const mm = Number(parts.find((x) => x.type === "minute")?.value ?? 0);
+                      if (!slot.test(hh)) return null;
+                      const frac = Math.min(0.98, Math.max(0, ((hh - slot.start) * 60 + mm) / 120));
+                      return (
+                        <span aria-hidden className="pointer-events-none absolute inset-x-0 z-10" style={{ top: `${frac * 100}%` }}>
+                          <span className="block border-t-2 border-[#ff5a1f]" />
+                          <span className="absolute -top-2 left-1 rounded bg-[#ff5a1f] px-1 text-[9px] font-bold text-white">Now</span>
+                        </span>
+                      );
+                    })() : null}
                     {cellPosts.map((p) => (
                       <div key={p.id} onClick={(e) => e.stopPropagation()}>
                         <CalPostCard post={p} onEdit={onEdit} />
@@ -7568,6 +8179,11 @@ function MonthCalendarView({
         </div>
       ) : null}
 
+      {scheduled.length === 0 ? (
+        <p className="px-4 pb-3 text-sm text-zinc-400 sm:px-6">
+          Nothing is scheduled this month. Tap any day — or its + button — to create a post for that day.
+        </p>
+      ) : null}
       <div className="overflow-x-auto px-4 sm:px-6">
         <div className="min-w-[680px]">
           <div className="grid grid-cols-7 gap-px overflow-hidden rounded-t-xl border border-[#262626] bg-[#262626]">
@@ -7733,13 +8349,21 @@ function ChannelRowMenu({
   onRename,
   onToggleConnected,
   onRemove,
+  onViewCalendar,
 }: {
   channel: Channel;
   onRename: () => void;
   onToggleConnected: () => void;
   onRemove: () => void;
+  onViewCalendar?: () => void;
 }) {
   const { open, setOpen, toggle, ref } = useDropdown<HTMLSpanElement>();
+  const [flipUp, setFlipUp] = useState(false);
+  useEffect(() => {
+    if (!open || !ref.current) return;
+    const rect = ref.current.getBoundingClientRect();
+    setFlipUp(rect.bottom + 340 > window.innerHeight);
+  }, [open, ref]);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const [linkNote, setLinkNote] = useState(false);
   const item =
@@ -7758,7 +8382,10 @@ function ChannelRowMenu({
         ⋮
       </button>
       {open ? (
-        <span role="menu" aria-label={`Actions for ${channel.displayName || channel.handle}`} className={`absolute right-0 top-full z-30 mt-1 block w-64 ${DD_PANEL}`}>
+        <span role="menu" aria-label={`Actions for ${channel.displayName || channel.handle}`} className={`absolute right-0 z-30 mt-1 block max-h-[70vh] w-64 overflow-y-auto ${flipUp ? "bottom-full mb-1" : "top-full"} ${DD_PANEL}`}>
+          <button type="button" role="menuitem" className={item} onClick={() => { setOpen(false); onViewCalendar?.(); }}>
+            View calendar
+          </button>
           <button type="button" role="menuitem" className={item} onClick={() => { setOpen(false); onRename(); }}>
             View on platform
           </button>
@@ -7834,6 +8461,7 @@ function ChannelSettings({
     try { return window.localStorage.getItem(`postboard-paused-${channel.id}`) === "1"; } catch { return false; }
   });
   const [notifOn, setNotifOn] = useState(true);
+  const [linkShorten, setLinkShorten] = useState<boolean>(() => { try { return window.localStorage.getItem(`postboard-linkshorten-${channel.id}`) === "1"; } catch { return false; } });
   const [queueMsg, setQueueMsg] = useState("");
   const [confirmQueueAction, setConfirmQueueAction] = useState<"" | "clean" | "drafts" | "empty">("");
   const dashQ = useQuery({ queryKey: ["dashboard"], queryFn: () => api.getDashboard({}) });
@@ -8075,7 +8703,7 @@ function ChannelSettings({
             <span className="text-sm">
               <span className="block font-semibold text-zinc-100">Connection</span>
               <span className="block text-zinc-500">
-                {channel.connected ? "Connected — Muse can publish to this channel." : "Not connected — posts to this channel will fail until it's connected."}
+                {channel.connected ? "Connected — PostBoard can publish to this channel." : "Not connected — posts to this channel will fail until it's connected."}
               </span>
               {channel.connectionNote ? (
                 <span className="mt-0.5 block max-w-md text-zinc-400">{channel.connectionNote}</span>
@@ -8128,8 +8756,22 @@ function ChannelSettings({
           <div className="flex flex-wrap items-center gap-3">
             <span className="text-sm">
               <span className="block font-semibold text-zinc-100">Link Shortening</span>
-              <span className="block text-zinc-500">Links in this channel&apos;s posts are shortened at publish time when Link shortening is on in the composer.</span>
+              <span className="block text-zinc-500">When on, links in this channel&apos;s posts are shortened at publish time. {linkShorten ? "On for this channel." : "Off for this channel."}</span>
             </span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={linkShorten}
+              aria-label={`Link shortening for ${channel.displayName || channel.handle}`}
+              onClick={() => {
+                const next = !linkShorten;
+                setLinkShorten(next);
+                try { window.localStorage.setItem(`postboard-linkshorten-${channel.id}`, next ? "1" : "0"); } catch { /* storage unavailable */ }
+              }}
+              className={`relative ml-auto h-7 w-12 shrink-0 rounded-full transition ${linkShorten ? "bg-[#a9dd8e]" : "bg-[#3a3a3a]"}`}
+            >
+              <span aria-hidden className={`absolute top-0.5 h-6 w-6 rounded-full bg-white transition-all ${linkShorten ? "left-[22px]" : "left-0.5"}`} />
+            </button>
           </div>
           <div className="flex flex-wrap items-center gap-3">
             <span className="text-sm">
@@ -8501,11 +9143,13 @@ function ChannelsView({
   groups,
   invalidate,
   onConnectChannel,
+  onViewCalendar,
 }: {
   channels: Channel[];
   groups: Group[];
   invalidate: () => void;
   onConnectChannel?: () => void;
+  onViewCalendar?: (ch: Channel) => void;
 }) {
   const queryClient = useQueryClient();
   const [platform, setPlatform] = useState<Platform>("youtube");
@@ -8615,7 +9259,7 @@ function ChannelsView({
   };
 
   return (
-    <section aria-label="Channels">
+    <section aria-label="Channels" className="pb-20">
       <div className="flex flex-wrap items-center gap-3">
         <h1 className="font-display text-[28px] font-bold tracking-tight">Channels</h1>
         <button
@@ -8724,7 +9368,7 @@ function ChannelsView({
       {/* Connected count */}
       <div className="mt-7 flex flex-wrap items-center gap-3">
         <h2 className="text-[15px] font-medium text-zinc-100">
-          {connectedCount} Channels Connected
+          {channelConnectedLabel(connectedCount)}
         </h2>
         <span aria-hidden className="ml-auto flex gap-1.5">
           {channels.map((c) => (
@@ -8824,8 +9468,8 @@ function ChannelsView({
                           <BrandGlyph k={brandKeyFromLabel(meta.label)} />
                         </span>
                       </span>
-                      <span className="min-w-0 leading-tight">
-                        <span className="block truncate text-[15px] font-medium text-zinc-100">
+                      <button type="button" onClick={() => onViewCalendar?.(ch)} aria-label={`Open the ${ch.displayName || ch.handle} calendar`} title="Open this channel's calendar" className="min-w-0 text-left leading-tight">
+                        <span className="block truncate text-[15px] font-medium text-zinc-100 hover:underline">
                           {ch.displayName || ch.handle}
                         </span>
                         <span className="block truncate text-sm text-zinc-500">
@@ -8836,7 +9480,7 @@ function ChannelsView({
                             {ch.connectionNote}
                           </span>
                         ) : null}
-                      </span>
+                      </button>
                       {!ch.connected ? (
                         <span className="flex flex-wrap items-center gap-2.5">
                           <span className="flex items-center gap-1.5 text-sm font-medium text-[#e88f7a]">
@@ -8882,6 +9526,7 @@ function ChannelsView({
                         ) : (
                           <ChannelRowMenu
                             channel={ch}
+                            onViewCalendar={() => onViewCalendar?.(ch)}
                             onRename={() => openSettings(ch, "general")}
                             onToggleConnected={() => {
                               if (ch.connected) connectMut.mutate({ id: ch.id, connected: false });
@@ -8958,6 +9603,18 @@ function LibraryView({
 }) {
   const [newTitle, setNewTitle] = useState("");
   const [libError, setLibError] = useState("");
+  const [libSearch, setLibSearch] = useState("");
+  const [libSort, setLibSort] = useState("newest");
+  const [libSource, setLibSource] = useState("");
+  const [previewItem, setPreviewItem] = useState<LibraryItem | null>(null);
+  const visibleItems = items
+    .filter((it) => (!libSearch.trim() || it.title.toLowerCase().includes(libSearch.trim().toLowerCase())) && (!libSource || it.source === libSource))
+    .sort((a, b) => {
+      if (libSort === "oldest") return a.id - b.id;
+      if (libSort === "title") return a.title.localeCompare(b.title);
+      if (libSort === "duration") return (a.durationLabel || "").localeCompare(b.durationLabel || "");
+      return b.id - a.id;
+    });
   const [adding, setAdding] = useState(false);
   const libFileRef = useRef<HTMLInputElement>(null);
   const [pendingFile, setPendingFile] = useState<File | null>(null);
@@ -8991,6 +9648,14 @@ function LibraryView({
 
   async function attachToItem(file: File) {
     if (!attachTarget) return;
+    if (!file.type.startsWith("video/") && !file.type.startsWith("image/")) {
+      setLibError("That file isn't a video or image — pick an MP4/MOV video or an image file.");
+      return;
+    }
+    if (file.size > 100_000_000) {
+      setLibError("That file is over 100 MB — trim it or compress it before adding it to the library.");
+      return;
+    }
     setLibError("");
     setAttaching(true);
     try {
@@ -9028,6 +9693,16 @@ function LibraryView({
         mediaName: null,
       };
       if (pendingFile) {
+        if (!pendingFile.type.startsWith("video/") && !pendingFile.type.startsWith("image/")) {
+          setLibError("That file isn't a video or image — pick an MP4/MOV video or an image file.");
+          setAdding(false);
+          return;
+        }
+        if (pendingFile.size > 100_000_000) {
+          setLibError("That file is over 100 MB — trim it or compress it before adding it to the library.");
+          setAdding(false);
+          return;
+        }
         const { dataBase64, mimeType } = await fileToBase64(pendingFile);
         const up = await uploadMut.mutateAsync({
           dataBase64,
@@ -9098,21 +9773,36 @@ function LibraryView({
         ) : null}
       </div>
 
+      <div className="mt-4 flex flex-wrap items-center gap-2">
+        <label className="flex min-h-10 flex-1 items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 focus-within:border-[#a9dd8e]">
+          <span className="sr-only">Search the library</span>
+          <input type="search" value={libSearch} onChange={(e) => setLibSearch(e.target.value)} placeholder="Search videos" aria-label="Search the library" className="w-full min-w-32 bg-transparent text-sm focus:outline-none" />
+        </label>
+        <MenuSelect value={libSource} onChange={setLibSource} ariaLabel="Filter library by source" variant="box" options={[{ value: "", label: "Source: All" }, ...[...new Set(items.map((i) => i.source).filter(Boolean))].map((s) => ({ value: s, label: s }))]} />
+        <MenuSelect value={libSort} onChange={setLibSort} ariaLabel="Sort the library" variant="box" options={[{ value: "newest", label: "Sort: Newest first" }, { value: "oldest", label: "Sort: Oldest first" }, { value: "title", label: "Sort: Title A–Z" }, { value: "duration", label: "Sort: Duration" }]} />
+      </div>
       {items.length === 0 ? (
         <p className="mt-6 text-center text-sm text-[var(--dim)]">The library is empty.</p>
+      ) : visibleItems.length === 0 ? (
+        <p className="mt-6 text-center text-sm text-[var(--dim)]">No videos match that search or filter.</p>
       ) : (
         <ul className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3">
-          {items.map((item) => {
+          {visibleItems.map((item) => {
             const hasFile = !!(item.mediaBlobUrl || item.mediaUrl);
             return (
             <li key={item.id} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
-              <MediaThumb
-                blobUrl={item.mediaBlobUrl}
-                mediaUrl={item.mediaUrl}
-                mime={item.mediaMime}
-                title={item.title}
-                className="aspect-[9/16] w-full rounded-lg"
-              />
+              <span className="relative block">
+                <MediaThumb
+                  blobUrl={item.mediaBlobUrl}
+                  mediaUrl={item.mediaUrl}
+                  mime={item.mediaMime}
+                  title={item.title}
+                  className="aspect-[9/16] w-full rounded-lg"
+                />
+                {item.durationLabel ? (
+                  <span className="absolute bottom-1.5 right-1.5 rounded bg-black/75 px-1.5 py-0.5 text-[11px] font-bold text-white">{item.durationLabel}</span>
+                ) : null}
+              </span>
               <p className="mt-2 line-clamp-3 min-h-12 text-sm font-semibold leading-snug">{item.title}</p>
               <p className="mt-1 line-clamp-1 text-xs text-[var(--dim)]">
                 {item.source}
@@ -9123,13 +9813,20 @@ function LibraryView({
               ) : (
                 <p className="mt-1 text-xs font-semibold text-[#e8a13a]">No video file attached yet</p>
               )}
-              <div className="mt-2 flex gap-2">
+              <div className="mt-2 flex flex-wrap gap-2">
                 <button
                   type="button"
                   onClick={() => onUse(item)}
                   className="min-h-9 flex-1 rounded-lg bg-[var(--signal)] px-3 py-1.5 text-sm font-bold text-white"
                 >
                   Use in Post
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewItem(item)}
+                  className="min-h-9 rounded-lg border border-[var(--border)] px-2.5 py-1.5 text-sm font-medium text-zinc-100"
+                >
+                  Preview
                 </button>
                 <button
                   type="button"
@@ -9156,6 +9853,31 @@ function LibraryView({
           })}
         </ul>
       )}
+      {previewItem ? (
+        <div className="fixed inset-0 z-[65] flex items-center justify-center bg-black/75 p-4" role="dialog" aria-modal="true" aria-label={`Preview: ${previewItem.title}`}>
+          <button type="button" aria-label="Close preview" onClick={() => setPreviewItem(null)} className="absolute inset-0 h-full w-full cursor-default" />
+          <div className="relative w-full max-w-sm rounded-2xl bg-[#1e1e1e] p-4 shadow-2xl ring-1 ring-white/10">
+            <p className="pr-8 text-sm font-bold text-zinc-100">{previewItem.title}</p>
+            <p className="mt-0.5 text-xs text-zinc-500">{previewItem.source}{previewItem.durationLabel ? ` · ${previewItem.durationLabel}` : ""}</p>
+            <div className="mt-3 overflow-hidden rounded-xl bg-black">
+              {previewItem.mediaBlobUrl || previewItem.mediaUrl ? (
+                (previewItem.mediaMime ?? "").startsWith("image/") ? (
+                  <img src={previewItem.mediaBlobUrl ?? previewItem.mediaUrl} alt="" className="aspect-[9/16] w-full object-contain" />
+                ) : (
+                  <video src={previewItem.mediaBlobUrl ?? previewItem.mediaUrl} className="aspect-[9/16] w-full object-contain" controls autoPlay playsInline preload="metadata" />
+                )
+              ) : (
+                <p className="px-4 py-10 text-center text-sm text-[#e8a13a]">No video file attached yet — attach one below, or from the card, before using this in a post.</p>
+              )}
+            </div>
+            <span className="mt-3 flex gap-2">
+              <button type="button" onClick={() => { const it = previewItem; setPreviewItem(null); onUse(it); }} className="min-h-10 flex-1 rounded-lg bg-[var(--signal)] px-3 text-sm font-bold text-white">Use in Post</button>
+              <button type="button" onClick={() => setPreviewItem(null)} className="min-h-10 rounded-lg border border-[var(--border)] px-3 text-sm font-semibold text-zinc-100">Close</button>
+            </span>
+            <button type="button" onClick={() => setPreviewItem(null)} aria-label="Close preview" className="absolute right-3 top-3 flex h-8 w-8 items-center justify-center rounded-lg text-zinc-300 hover:bg-white/5">✕</button>
+          </div>
+        </div>
+      ) : null}
       <input
         ref={attachFileRef}
         type="file"

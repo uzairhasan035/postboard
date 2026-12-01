@@ -99,6 +99,7 @@ export interface PostDoc {
   userId: number | null;
   title: string;
   content: string;
+  platformCaptions: string;
   hashtags: string;
   mediaUrl: string;
   mediaBlobKey: string | null;

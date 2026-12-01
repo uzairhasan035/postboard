@@ -87,6 +87,7 @@ export interface Post {
   id: number;
   title: string;
   content: string;
+  platformCaptions: string;
   hashtags: string;
   mediaUrl: string;
   mediaBlobUrl: string | null;
@@ -172,6 +173,7 @@ export interface Actions {
   publishPost: Call<Ok>;
   setTargetNote: Call<Ok>;
   addPostTag: Call<Ok>;
+  deleteAccount: Call<Ok>;
   suggestCaption: Call<{ caption: string; hashtags: string }>;
   recordPublishResult: Call<Ok>;
 }
