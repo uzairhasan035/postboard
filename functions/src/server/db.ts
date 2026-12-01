@@ -38,7 +38,7 @@ export type Db = Firestore;
 export function toDate(value: unknown): Date | null {
   if (value == null) return null;
   if (value instanceof Date) return value;
-  if (value instanceof Timestamp) return value.toDate();
+  if (value instanceof Timestamp) return (value as { toDate: () => Date }).toDate();
   if (
     typeof value === "object" &&
     typeof (value as { toDate?: unknown }).toDate === "function"
@@ -94,7 +94,7 @@ export function getAdminApp(env: PostBoardEnv): App {
     credential: cert({
       projectId,
       clientEmail,
-      privateKey: privateKey.replace(/\\n/g, "\n"),
+      privateKey: privateKey.replace(/\n/g, "\n"),
     }),
     storageBucket,
   });
