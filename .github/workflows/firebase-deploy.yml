@@ -11,10 +11,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: 20
 
@@ -42,12 +42,12 @@ jobs:
             # Keep the private key on one line: turn any real newlines into \n escapes.
             PRIVATE_KEY_ESCAPED=$(printf '%s' "$FIREBASE_PRIVATE_KEY" | sed ':a;N;$!ba;s/\n/\\n/g')
             echo "FIREBASE_PRIVATE_KEY=$PRIVATE_KEY_ESCAPED"
-            [ -n "$FIREBASE_STORAGE_BUCKET" ] && echo "FIREBASE_STORAGE_BUCKET=$FIREBASE_STORAGE_BUCKET"
-            [ -n "$GOOGLE_CLIENT_ID" ] && echo "GOOGLE_CLIENT_ID=$GOOGLE_CLIENT_ID"
+            if [ -n "$FIREBASE_STORAGE_BUCKET" ]; then echo "FIREBASE_STORAGE_BUCKET=$FIREBASE_STORAGE_BUCKET"; fi
+            if [ -n "$GOOGLE_CLIENT_ID" ]; then echo "GOOGLE_CLIENT_ID=$GOOGLE_CLIENT_ID"; fi
             echo "SETUP_SECRET=$SETUP_SECRET"
             echo "CRON_SECRET=$CRON_SECRET"
-            [ -n "$OPENAI_API_KEY" ] && echo "OPENAI_API_KEY=$OPENAI_API_KEY"
-            [ -n "$OPENAI_MODEL" ] && echo "OPENAI_MODEL=$OPENAI_MODEL"
+            if [ -n "$OPENAI_API_KEY" ]; then echo "OPENAI_API_KEY=$OPENAI_API_KEY"; fi
+            if [ -n "$OPENAI_MODEL" ]; then echo "OPENAI_MODEL=$OPENAI_MODEL"; fi
           } > functions/.env.postboard-e3752
 
       - name: Deploy Hosting
