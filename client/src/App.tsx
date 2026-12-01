@@ -1383,10 +1383,7 @@ function LoginScreen({ onSignedIn, onPrivacy }: { onSignedIn: (token: string, pr
   const [setupBusy, setSetupBusy] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [gisFailed, setGisFailed] = useState(false);
   const [legalNote, setLegalNote] = useState<string | null>(null);
-  const [gisReady, setGisReady] = useState(false);
-  const tokenClientRef = useRef<{ requestAccessToken: (o?: unknown) => void } | null>(null);
 
   const legalNotes: Record<string, string> = {
     Terms: "PostBoard is your own social media workspace. You sign in with Google, connect your own channels, and stay in control of everything you schedule and publish from it.",
@@ -1408,71 +1405,78 @@ function LoginScreen({ onSignedIn, onPrivacy }: { onSignedIn: (token: string, pr
   };
 
   const startGoogleSignIn = () => {
+    if (!clientId) return;
     setError("");
-    const client = tokenClientRef.current;
-    if (!client) {
-      setError("Google sign-in is still loading. Please try again in a moment.");
-      return;
+    // Full-page redirect to Google's own sign-in and account chooser.
+    // The previous flow opened Google in a popup (the GIS token client),
+    // and the popup never opened: its error callback fired the moment
+    // the button was tapped, leaving only the red "could not open"
+    // message. Browsers block or silently close OAuth popups in common
+    // setups (popup blockers, embedded webviews, strict third-party
+    // cookie settings), so the popup cannot be relied on. A top-level
+    // navigation cannot be popup-blocked: the button is still
+    // PostBoard's own plain "Sign in with Google" button, and Google
+    // sends the browser back to this page with the access token in the
+    // URL fragment, where the effect below finishes the sign-in through
+    // the same server action the popup flow used.
+    const state = `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+    try {
+      window.sessionStorage.setItem("postboard-google-oauth-state", state);
+    } catch {
+      // storage unavailable — the server still verifies the token itself
     }
-    client.requestAccessToken({ prompt: "select_account" });
+    const redirectUri = `${window.location.origin}${window.location.pathname}`;
+    const authUrl =
+      "https://accounts.google.com/o/oauth2/v2/auth" +
+      `?client_id=${encodeURIComponent(clientId)}` +
+      `&redirect_uri=${encodeURIComponent(redirectUri)}` +
+      "&response_type=token" +
+      `&scope=${encodeURIComponent("openid email profile")}` +
+      "&prompt=select_account" +
+      `&state=${encodeURIComponent(state)}`;
+    const nav = window.open(authUrl, "_top");
+    if (!nav) {
+      setError("Your browser blocked the move to Google's sign-in. Allow pop-ups and redirects for this site, then try again.");
+    }
   };
 
+  // Completes a redirect sign-in. When Google sends the browser back,
+  // the access token sits in the URL fragment: check the state value
+  // against the one stored before leaving, scrub the token out of the
+  // address bar, and finish through the normal sign-in action.
+  const oauthReturnHandledRef = useRef(false);
   useEffect(() => {
-    if (!clientId) return;
-    let cancelled = false;
-    const init = () => {
-      if (cancelled) return;
-      const g = (window as unknown as {
-        google?: {
-          accounts?: {
-            oauth2?: {
-              initTokenClient: (c: unknown) => { requestAccessToken: (o?: unknown) => void };
-            };
-          };
-        };
-      }).google;
-      if (!g?.accounts?.oauth2) return;
-      // The visible button is PostBoard's own plain "Sign in with Google"
-      // button below — Google's rendered button is never used, because it
-      // personalises itself with the signed-in account's name, email and
-      // profile picture. The button click opens Google's account chooser
-      // popup through the OAuth token client (always the chooser, via
-      // prompt: "select_account"); the server verifies the returned
-      // token with Google exactly as it verifies ID tokens.
-      tokenClientRef.current = g.accounts.oauth2.initTokenClient({
-        client_id: clientId,
-        scope: "openid email profile",
-        prompt: "select_account",
-        callback: (resp: { access_token?: string; error?: string }) => {
-          if (resp.access_token) {
-            void handleAccessToken(resp.access_token);
-          } else if (resp.error) {
-            setError("Google sign-in didn't finish. Please try again.");
-          }
-        },
-        error_callback: () => {
-          setError("Google sign-in could not open. Check your connection and try again.");
-        },
-      });
-      setGisReady(true);
-    };
-    const existing = document.querySelector<HTMLScriptElement>('script[src="https://accounts.google.com/gsi/client"]');
-    if (existing && (window as unknown as { google?: unknown }).google) {
-      init();
-    } else if (existing) {
-      existing.addEventListener("load", init);
-    } else {
-      const s = document.createElement("script");
-      s.src = "https://accounts.google.com/gsi/client";
-      s.async = true;
-      s.defer = true;
-      s.addEventListener("load", init);
-      s.addEventListener("error", () => setGisFailed(true));
-      document.head.appendChild(s);
+    if (oauthReturnHandledRef.current) return;
+    const hash = window.location.hash;
+    if (!hash.includes("access_token=") && !hash.startsWith("#error=")) return;
+    oauthReturnHandledRef.current = true;
+    const params = new URLSearchParams(hash.replace(/^#/, ""));
+    const accessToken = params.get("access_token");
+    const returnedState = params.get("state");
+    let expectedState: string | null = null;
+    try {
+      expectedState = window.sessionStorage.getItem("postboard-google-oauth-state");
+      window.sessionStorage.removeItem("postboard-google-oauth-state");
+    } catch {
+      // storage unavailable — the state check is skipped; the server
+      // still verifies the token with Google before signing in
     }
-    return () => { cancelled = true; };
+    try {
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    } catch {
+      // history unavailable — the fragment just stays in the address bar
+    }
+    if (!accessToken) {
+      setError("Google sign-in didn't finish. Please try again.");
+      return;
+    }
+    if (expectedState && returnedState !== expectedState) {
+      setError("That Google sign-in could not be verified. Please try again.");
+      return;
+    }
+    void handleAccessToken(accessToken);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clientId]);
+  }, []);
 
   const saveClientId = async () => {
     const v = clientIdDraft.trim();
@@ -1508,7 +1512,7 @@ function LoginScreen({ onSignedIn, onPrivacy }: { onSignedIn: (token: string, pr
               <button
                 type="button"
                 onClick={startGoogleSignIn}
-                disabled={!gisReady || busy}
+                disabled={busy}
                 aria-label="Sign in with Google"
                 className="mt-6 flex min-h-12 w-full items-center justify-center gap-3 rounded-full bg-white px-4 py-2 text-[15px] font-semibold text-[#1f1f1f] shadow-sm transition hover:bg-zinc-100 disabled:cursor-wait disabled:opacity-70"
               >
@@ -1516,9 +1520,6 @@ function LoginScreen({ onSignedIn, onPrivacy }: { onSignedIn: (token: string, pr
                 Sign in with Google
               </button>
               {busy ? <p className="mt-3 text-sm text-zinc-400">Signing you in…</p> : null}
-              {gisFailed ? (
-                <p role="alert" className="mt-3 text-sm text-red-400">Google sign-in could not load. Check your connection and reload this page.</p>
-              ) : null}
               {error ? <p role="alert" className="mt-3 text-sm text-red-400">{error}</p> : null}
               <p className="mt-5 text-xs leading-relaxed text-zinc-500">
                 Google verifies your sign-in and PostBoard receives your name, email and profile picture from Google. First time? Your account is created automatically, and a new account starts empty. No password is stored.
@@ -1531,7 +1532,7 @@ function LoginScreen({ onSignedIn, onPrivacy }: { onSignedIn: (token: string, pr
               </p>
               <ol className="mt-3 list-decimal space-y-1.5 pl-5 text-sm leading-relaxed text-zinc-400">
                 <li>Open <span className="text-zinc-200">Google Cloud Console → APIs &amp; Services → Credentials</span>.</li>
-                <li>Create an <span className="text-zinc-200">OAuth client ID (Web application)</span> and add this page's web address under Authorized JavaScript origins.</li>
+                <li>Create an <span className="text-zinc-200">OAuth client ID (Web application)</span> and add this page's web address under Authorized JavaScript origins and under Authorized redirect URIs.</li>
                 <li>Paste the client ID here (it ends in <span className="text-zinc-200">.apps.googleusercontent.com</span>). It is not a secret.</li>
               </ol>
               <label className="mt-4 block">
