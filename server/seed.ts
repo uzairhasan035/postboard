@@ -9,13 +9,13 @@
 // with Google (uzair.hasan035@gmail.com) they attach to that account,
 // exactly like the original. Every write is guarded by an existence
 // check, so re-running setup never duplicates rows or overwrites edits.
-import { Timestamp, nextId, type Db } from "./db";
+import { Timestamp, nextId, type Db } from "./db.js";
 import {
   COLLECTIONS,
   type ChannelDoc,
   type GroupDoc,
   type LibraryItemDoc,
-} from "./schema";
+} from "./schema.js";
 
 const WHW_NOT_CREATED_NOTE =
   "This account has not been created yet, so there is nothing to connect. Create it on the platform first, then use Connect here and PostBoard will check it for real.";
