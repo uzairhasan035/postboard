@@ -1,0 +1,23 @@
+# PostBoard's auto-publisher Cron Worker — a separate, tiny Cloudflare
+# Worker whose Cron Trigger POSTs to the Pages site's publisher
+# endpoint every 15 minutes. Cron Triggers are free on Cloudflare's
+# free plan (this is NOT a daily cron and needs no paid plan).
+#
+# Deploy from the repo root:
+#   npx wrangler deploy --config cron-publisher/wrangler.toml
+# Then set the CRON_SECRET secret to match the Pages project:
+#   npx wrangler secret put CRON_SECRET --config cron-publisher/wrangler.toml
+# and set POSTBOARD_URL below (or in the dashboard) to the real Pages
+# address once the Pages site is deployed. See README.
+
+name = "postboard-publisher"
+main = "src/index.ts"
+compatibility_date = "2025-01-15"
+
+[triggers]
+crons = ["*/15 * * * *"]
+
+[vars]
+# The PostBoard Pages site's address — update to the real address
+# after the Pages deploy (or your custom domain, if you add one).
+POSTBOARD_URL = "https://postboard.pages.dev"

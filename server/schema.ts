@@ -1,10 +1,10 @@
 // PostBoard database schema — Firestore edition, for the standalone
-// Vercel deployment. Same collections, fields and meaning as the Muse
+// Cloudflare deployment. Same collections, fields and meaning as the Muse
 // original's tables; only the store changed (Firestore documents instead
 // of SQL rows). Document ids are the string form of each document's
 // integer `id` field (see nextId in db.ts), and instants are stored as
 // Firestore Timestamps.
-import type { Timestamp } from "firebase-admin/firestore";
+import type { Timestamp } from "./db";
 
 export const PLATFORMS = [
   "youtube",

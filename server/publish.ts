@@ -2,7 +2,7 @@
 //
 // In the Muse original, publishing is carried out by the user's own Muse
 // agent, which holds the connected social accounts and reports a real
-// per-channel result back. A standalone Vercel deployment has no such
+// per-channel result back. A standalone Cloudflare deployment has no such
 // agent and holds no platform credentials, so there is no honest way for
 // it to claim a post went live. Following the original's own rule — only
 // mark a target "published" if the post is genuinely live, otherwise mark
@@ -19,7 +19,7 @@ import {
 } from "./schema";
 
 export const NO_PUBLISHER_REASON =
-  "Not posted: this standalone copy has no connected publishing agent. In the Muse version of PostBoard, your Muse agent posts through your connected accounts; this Vercel copy holds no platform logins, so it cannot post for real.";
+  "Not posted: this standalone copy has no connected publishing agent. In the Muse version of PostBoard, your Muse agent posts through your connected accounts; this Cloudflare copy holds no platform logins, so it cannot post for real.";
 
 async function targetsOfPost(db: Db, postId: number): Promise<PostTargetDoc[]> {
   const snap = await db
@@ -81,10 +81,11 @@ export async function dispatchPublish(db: Db, postId: number): Promise<void> {
 }
 
 /**
- * The 15-minute auto-publisher (Vercel Cron → /api/cron/publish-due):
- * publishes every queued or scheduled post whose time has arrived, and
- * re-sends posts stuck in "publishing" for over 30 minutes. Same logic as
- * the original's publishDuePosts action.
+ * The 15-minute auto-publisher (Cloudflare Workers Cron Trigger, every
+ * 15 minutes → POST /api/cron/publish-due): publishes every queued or
+ * scheduled post whose time has arrived, and re-sends posts stuck in
+ * "publishing" for over 30 minutes. Same logic as the original's
+ * publishDuePosts action.
  */
 export async function publishDuePosts(db: Db): Promise<{ dispatched: number }> {
   const now = new Date();

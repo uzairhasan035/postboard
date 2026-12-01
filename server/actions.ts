@@ -1,19 +1,18 @@
-// PostBoard server actions — standalone Vercel edition.
+// PostBoard server actions — standalone Cloudflare edition.
 //
 // A faithful port of the Muse original's actions: same action names, same
 // request/response shapes, same rules (Google-only sign-in verified with
 // Google, per-account data scoping, the owner's legacy-data claim, Next
 // Available posting slots, honest Connected state). The differences are
 // only where the Muse runtime itself provided something:
-//   - database: Firebase Firestore (FIREBASE_* env vars) instead of the
-//     Muse database
-//   - media: Vercel Blob instead of Muse blob storage
+//   - database: Firebase Firestore over its REST API (FIREBASE_* env
+//     bindings) instead of the Muse database — see db.ts for why REST
+//   - media: Cloudflare R2 instead of Muse blob storage
 //   - Google client ID: GOOGLE_CLIENT_ID env var, or the value saved from
 //     the login screen exactly as in the original
 //   - publishing / connection checks / AI captions: see publish.ts and the
 //     notes on those actions — no Muse agent exists here, and the code
 //     says so instead of pretending.
-import { put as blobPut } from "@vercel/blob";
 import { z } from "zod";
 import type {
   Channel as ChannelOut,
@@ -25,6 +24,7 @@ import type {
   PostTarget as TargetOut,
   Profile,
 } from "../client/src/lib/actionTypes";
+import type { PostBoardEnv } from "./cf-env";
 import {
   Timestamp,
   getDb,
@@ -37,6 +37,7 @@ import {
 } from "./db";
 import { getGoogleClientId } from "./env";
 import { dispatchPublish, publishDuePosts, settlePost } from "./publish";
+import { putMedia } from "./storage";
 import {
   COLLECTIONS,
   PLATFORMS,
@@ -110,8 +111,9 @@ function serGroup(r: GroupDoc): GroupOut {
 
 /**
  * Media references are directly servable URLs in this deployment: uploads
- * live on Vercel Blob (full https URL) and the seeded library videos are
- * static files served from client/public/ ("/library/…"). Anything else is not a URL we can
+ * live in Cloudflare R2 and are served by this site under "/media/…", and
+ * the seeded library videos are static files served from
+ * client/public/ ("/library/…"). Anything else is not a URL we can
  * serve, so it resolves to null — same contract as the original.
  */
 function blobUrl(key: string | null): string | null {
@@ -442,7 +444,7 @@ interface ActionDef {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   request: z.ZodType<any>;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  handler: (db: Db, args: any) => Promise<unknown>;
+  handler: (db: Db, args: any, env: PostBoardEnv) => Promise<unknown>;
 }
 
 function defineAction(def: ActionDef): ActionDef {
@@ -452,14 +454,14 @@ function defineAction(def: ActionDef): ActionDef {
 export const Actions: Record<string, ActionDef> = {
   getAuthConfig: defineAction({
     request: z.object({}),
-    handler: async (db) => {
-      return { googleClientId: await getGoogleClientId(db) };
+    handler: async (db, _args, env) => {
+      return { googleClientId: await getGoogleClientId(db, env) };
     },
   }),
 
   setGoogleClientId: defineAction({
     request: z.object({ ...authField, clientId: z.string().trim().min(10).max(200).regex(/^[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/, "That doesn't look like a Google OAuth client ID (it ends in .apps.googleusercontent.com).") }),
-    handler: async (db, args): Promise<Ok> => {
+    handler: async (db, args, env): Promise<Ok> => {
       const ref = db.collection(COLLECTIONS.settings).doc("google_client_id");
       const snap = await ref.get();
       const existing = snap.exists
@@ -468,7 +470,7 @@ export const Actions: Record<string, ActionDef> = {
       // When GOOGLE_CLIENT_ID is set as an env var it always wins, so a
       // saved value can only be changed by a signed-in user — same rule as
       // the original's "already set" case.
-      if (existing || process.env.GOOGLE_CLIENT_ID || process.env.VITE_GOOGLE_CLIENT_ID) {
+      if (existing || env.GOOGLE_CLIENT_ID || env.VITE_GOOGLE_CLIENT_ID) {
         await requireUser(db, args.sessionToken);
       }
       await ref.set(
@@ -481,8 +483,8 @@ export const Actions: Record<string, ActionDef> = {
 
   signInWithGoogle: defineAction({
     request: z.object({ ...authField, idToken: z.string().min(10).max(8192) }),
-    handler: async (db, args): Promise<{ token: string; profile: Profile }> => {
-      const clientId = await getGoogleClientId(db);
+    handler: async (db, args, env): Promise<{ token: string; profile: Profile }> => {
+      const clientId = await getGoogleClientId(db, env);
       if (!clientId) throw new Error("Google sign-in is not set up yet. Add the Google OAuth client ID first.");
       // Verify the ID token with Google: tokeninfo checks the signature and
       // returns the claims only for a genuine, unexpired Google token.
@@ -919,19 +921,15 @@ export const Actions: Record<string, ActionDef> = {
       mimeType: z.string().min(1).max(120),
       filename: z.string().max(200).default("media"),
     }),
-    handler: async (db, args): Promise<{ blobKey: string; url: string | null }> => {
+    handler: async (db, args, env): Promise<{ blobKey: string; url: string | null }> => {
       const user = await requireUser(db, args.sessionToken);
       void user;
-      // Vercel Blob replaces the Muse blob store; the returned public URL
-      // is stored as the media reference, exactly what the original stored
-      // as its blob key + URL pair.
-      const key = `media/${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      // Cloudflare R2 replaces the Muse blob store; the returned
+      // site-relative path is stored as the media reference, exactly what
+      // the original stored as its blob key + URL pair.
       const bytes = b64ToBytes(args.dataBase64);
-      const blob = await blobPut(key, bytes, {
-        access: "public",
-        contentType: args.mimeType,
-      });
-      return { blobKey: blob.url, url: blob.url };
+      const stored = await putMedia(env, bytes, args.mimeType);
+      return { blobKey: stored.blobKey, url: stored.url };
     },
   }),
 
@@ -1304,17 +1302,17 @@ export const Actions: Record<string, ActionDef> = {
       title: z.string().trim().max(300).default(""),
       draft: z.string().trim().max(2000).default(""),
     }),
-    handler: async (db, args): Promise<{ caption: string; hashtags: string }> => {
+    handler: async (db, args, env): Promise<{ caption: string; hashtags: string }> => {
       const user = await requireUser(db, args.sessionToken);
       void user;
       // The Muse original drafts captions with Muse's built-in AI. This
       // standalone copy has no model of its own: if you set OPENAI_API_KEY
       // it uses your OpenAI account for the same job; otherwise it says so
       // honestly instead of faking a suggestion.
-      const apiKey = process.env.OPENAI_API_KEY;
+      const apiKey = env.OPENAI_API_KEY;
       if (!apiKey) {
         throw new Error(
-          "The AI Assistant needs an AI key in this standalone copy — add OPENAI_API_KEY in the Vercel project's Environment Variables to switch it on.",
+          "The AI Assistant needs an AI key in this standalone copy — add OPENAI_API_KEY in the Cloudflare Pages project's environment variables to switch it on.",
         );
       }
       const prompt = [
@@ -1332,7 +1330,7 @@ export const Actions: Record<string, ActionDef> = {
           authorization: `Bearer ${apiKey}`,
         },
         body: JSON.stringify({
-          model: process.env.OPENAI_MODEL || "gpt-4o-mini",
+          model: env.OPENAI_MODEL || "gpt-4o-mini",
           messages: [{ role: "user", content: prompt }],
           response_format: { type: "json_object" },
         }),
@@ -1407,6 +1405,7 @@ export const Actions: Record<string, ActionDef> = {
 export async function runAction(
   name: string,
   rawArgs: unknown,
+  env: PostBoardEnv,
 ): Promise<unknown> {
   const def = Actions[name];
   if (!def) throw new Error("Unknown action.");
@@ -1415,5 +1414,5 @@ export async function runAction(
     const first = parsed.error.issues[0];
     throw new Error(first?.message ?? "That request was not valid.");
   }
-  return def.handler(getDb(), parsed.data);
+  return def.handler(getDb(env), parsed.data, env);
 }
