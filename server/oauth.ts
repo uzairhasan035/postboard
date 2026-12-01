@@ -88,7 +88,6 @@ const PLATFORM_OAUTH: Partial<Record<Platform, PlatformOAuthDef>> = {
       "pages_show_list",
       "pages_read_engagement",
       "pages_manage_posts",
-      "publish_to_groups",
     ],
   },
 };

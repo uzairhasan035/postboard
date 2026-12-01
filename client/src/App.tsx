@@ -2670,7 +2670,7 @@ const CONNECT_TILES: { key: string; name: string; kind: string }[] = [
   { key: "instagram", name: "Instagram", kind: "Business or Creator" },
   { key: "threads", name: "Threads", kind: "Profile" },
   { key: "linkedin", name: "LinkedIn", kind: "Page or Profile" },
-  { key: "facebook", name: "Facebook", kind: "Page or Group" },
+  { key: "facebook", name: "Facebook", kind: "Page" },
   { key: "youtube", name: "YouTube", kind: "Channel" },
   { key: "tiktok", name: "TikTok", kind: "Business or Personal" },
   { key: "x", name: "Twitter / X", kind: "Profile" },
@@ -2772,7 +2772,7 @@ const PLATFORM_SCOPES: Record<string, string> = {
   instagram: "instagram_business_basic · instagram_business_content_publish",
   threads: "threads_basic · threads_content_publish",
   linkedin: "openid · profile · w_member_social",
-  facebook: "pages_show_list · pages_read_engagement · pages_manage_posts · publish_to_groups",
+  facebook: "pages_show_list · pages_read_engagement · pages_manage_posts",
   tiktok: "user.info.basic · video.upload · video.publish",
   x: "tweet.read · tweet.write · users.read · offline.access",
 };
