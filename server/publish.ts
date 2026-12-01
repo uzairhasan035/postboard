@@ -13,11 +13,13 @@
 // The queue, scheduling, Next Available slots and the 15-minute
 // auto-publisher all behave exactly as in the original.
 import { Timestamp, toDate, type Db } from "./db.js";
+import type { PostBoardEnv } from "./env.js";
 import {
   fetchPlatformProfile,
   freshAccessToken,
   getConnection,
 } from "./oauth.js";
+import { fetchBlob } from "./storage.js";
 import {
   COLLECTIONS,
   type PostDoc,
@@ -101,13 +103,17 @@ async function setYouTubeThumbnail(
   token: string,
   videoId: string,
   post: PostDoc,
+  env: PostBoardEnv,
 ): Promise<{ applied: boolean; reason?: string } | null> {
   const thumbRef = post.thumbnailBlobKey ?? null;
   if (!thumbRef || !thumbRef.startsWith("https://")) return null;
   let bytes: Uint8Array;
   let mime = post.thumbnailMime ?? "";
   try {
-    const res = await fetch(thumbRef, { signal: AbortSignal.timeout(60_000) });
+    // The thumbnail is a private blob: fetch it with the store token.
+    const res = await fetchBlob(thumbRef, env, {
+      signal: AbortSignal.timeout(60_000),
+    });
     if (!res.ok) {
       return {
         applied: false,
@@ -168,6 +174,7 @@ async function publishToYouTube(
   db: Db,
   post: PostDoc,
   target: PostTargetDoc,
+  env: PostBoardEnv,
 ): Promise<PublishOutcome> {
   const conn = await getConnection(db, target.channelId);
   if (!conn) {
@@ -199,7 +206,8 @@ async function publishToYouTube(
   let bytes: Uint8Array;
   let mime = post.mediaMime || "video/mp4";
   try {
-    const mediaRes = await fetch(mediaRef, {
+    // The video is a private blob: fetch it with the store token.
+    const mediaRes = await fetchBlob(mediaRef, env, {
       signal: AbortSignal.timeout(120_000),
     });
     if (!mediaRes.ok) throw new Error(`HTTP ${mediaRes.status}`);
@@ -260,7 +268,7 @@ async function publishToYouTube(
   // The video is live — now apply the custom thumbnail, when the post
   // carries one. A thumbnail failure never un-publishes the video; it
   // is reported on the target instead (see dispatchPublish).
-  const thumbnail = await setYouTubeThumbnail(token, uj.id, post);
+  const thumbnail = await setYouTubeThumbnail(token, uj.id, post, env);
   return {
     ok: true,
     url: `https://www.youtube.com/watch?v=${uj.id}`,
@@ -274,7 +282,11 @@ async function publishToYouTube(
  * target settles honestly as failed with its reason (see the note at
  * the top of this file).
  */
-export async function dispatchPublish(db: Db, postId: number): Promise<void> {
+export async function dispatchPublish(
+  db: Db,
+  postId: number,
+  env: PostBoardEnv,
+): Promise<void> {
   const targets = await targetsOfPost(db, postId);
   const active = targets.filter(
     (t) => t.status === "publishing" || t.status === "pending",
@@ -288,7 +300,7 @@ export async function dispatchPublish(db: Db, postId: number): Promise<void> {
   for (const t of active) {
     const ref = db.collection(COLLECTIONS.postTargets).doc(String(t.id));
     if (t.platform === "youtube" && post) {
-      const outcome = await publishToYouTube(db, post, t);
+      const outcome = await publishToYouTube(db, post, t, env);
       if (outcome.ok) {
         // The post result states plainly whether the custom thumbnail
         // went on: a failure is written onto the target's note, where
@@ -336,7 +348,10 @@ export async function dispatchPublish(db: Db, postId: number): Promise<void> {
  * whose time has arrived, and re-sends posts stuck in "publishing" for
  * over 30 minutes. Same logic as the original's publishDuePosts action.
  */
-export async function publishDuePosts(db: Db): Promise<{ dispatched: number }> {
+export async function publishDuePosts(
+  db: Db,
+  env: PostBoardEnv,
+): Promise<{ dispatched: number }> {
   const now = new Date();
   let dispatched = 0;
   const dueSnap = await db
@@ -370,7 +385,7 @@ export async function publishDuePosts(db: Db): Promise<{ dispatched: number }> {
       .collection(COLLECTIONS.posts)
       .doc(String(p.id))
       .update({ status: "publishing", updatedAt: Timestamp.fromDate(now) });
-    await dispatchPublish(db, p.id);
+    await dispatchPublish(db, p.id, env);
     dispatched++;
   }
   const stuckSnap = await db
@@ -388,7 +403,7 @@ export async function publishDuePosts(db: Db): Promise<{ dispatched: number }> {
       .collection(COLLECTIONS.posts)
       .doc(String(p.id))
       .update({ updatedAt: Timestamp.fromDate(now) });
-    await dispatchPublish(db, p.id);
+    await dispatchPublish(db, p.id, env);
     dispatched++;
   }
   return { dispatched };

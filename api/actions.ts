@@ -6,6 +6,8 @@
 //   POST /api/actions            -> api/actions.ts (the one RPC endpoint)
 //   POST /api/setup              -> api/setup.ts (one-time seed,
 //                                     secret-guarded)
+//   GET|HEAD /api/media          -> api/media.ts (serves stored media
+//                                     from the private Blob store)
 //   GET|POST /api/cron/publish-due -> api/cron/publish-due.ts (the
 //                                     15-minute auto-publisher endpoint,
 //                                     pinged by the free cron-job.org

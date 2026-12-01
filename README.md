@@ -64,7 +64,9 @@ instead (step 6) — that is deliberate, not a missing piece.
 Uploads (profile pictures, channel DPs, post media, library files) live in
 Vercel Blob. In the Vercel project: **Storage → Create Database → Blob**
 (or connect the existing store). Vercel then sets `BLOB_READ_WRITE_TOKEN`
-on the project automatically — nothing to paste anywhere. The six library
+on the project automatically — nothing to paste anywhere. The store works
+whether it is configured public or private: uploads are stored private
+and served to the browser through the `/api/media` proxy. The six library
 videos are **not** in Blob: they are static files in
 `client/public/library/`, served by Vercel with the site.
 

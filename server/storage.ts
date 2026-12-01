@@ -1,16 +1,43 @@
 // Media storage for the standalone Vercel deployment: Vercel Blob.
 //
-// Uploads (profile pictures, channel DPs, post media, library files) are
-// stored in the project's Vercel Blob store and served from Blob's
-// public URLs — the returned URL is stored as the media reference,
-// exactly the "blob key + URL in one" contract the original used, so no
-// other code needs to know where the bytes live. The token comes from
-// the BLOB_READ_WRITE_TOKEN environment variable, which Vercel sets
-// automatically when a Blob store is connected to the project. The
-// seeded library videos are NOT in Blob: they are static files in
-// client/public/library/, served by Vercel directly.
+// The project's Blob store ("postboard-media") is configured for PRIVATE
+// access, so uploads must use `access: "private"` — requesting public
+// access on this store fails the upload outright with
+// "Vercel Blob: Cannot use public access on a private store."
+// Private blobs are never served by their raw URL: the browser loads them
+// through the same-origin proxy at /api/media (see api/media.ts), which
+// fetches the object with the store token, and server-side publishing
+// fetches them with the same token (see fetchBlob). The stored blob key
+// stays the raw blob URL, exactly the "blob key + URL in one" contract
+// the original used. The token comes from the BLOB_READ_WRITE_TOKEN
+// environment variable, which Vercel sets automatically when a Blob
+// store is connected to the project. The seeded library videos are NOT
+// in Blob: they are static files in client/public/library/, served by
+// Vercel directly.
 import { put } from "@vercel/blob";
 import type { PostBoardEnv } from "./env.js";
+
+/** True when the URL points at a Vercel Blob object (public or private). */
+export function isBlobUrl(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return (
+      u.protocol === "https:" &&
+      u.hostname.endsWith(".blob.vercel-storage.com")
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Same-origin URL that serves a stored blob to the browser (see
+ * api/media.ts). The raw blob URL must never be handed to the browser:
+ * the store is private, so it would not load.
+ */
+export function mediaProxyUrl(blobUrl: string): string {
+  return `/api/media?u=${encodeURIComponent(blobUrl)}`;
+}
 
 export async function putMedia(
   env: PostBoardEnv,
@@ -25,9 +52,28 @@ export async function putMedia(
   }
   const key = `uploads/${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   const blob = await put(key, Buffer.from(bytes), {
-    access: "public",
+    access: "private",
     contentType: mimeType,
     token,
   });
   return { blobKey: blob.url, url: blob.url };
+}
+
+/**
+ * Fetches a URL the server needs the bytes of (a stored media file for a
+ * YouTube upload, a custom thumbnail). Blob URLs are fetched with the
+ * store token, which is what makes a private blob readable server-side;
+ * any other URL is fetched exactly as given.
+ */
+export async function fetchBlob(
+  url: string,
+  env: PostBoardEnv,
+  init?: RequestInit,
+): Promise<Response> {
+  const headers = new Headers(init?.headers);
+  const token = (env.BLOB_READ_WRITE_TOKEN ?? "").trim();
+  if (token && isBlobUrl(url)) {
+    headers.set("authorization", `Bearer ${token}`);
+  }
+  return fetch(url, { ...init, headers });
 }

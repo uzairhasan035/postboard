@@ -35,7 +35,7 @@ export default async function handler(
     }
   }
   try {
-    const { dispatched } = await publishDuePosts(getDb(env));
+    const { dispatched } = await publishDuePosts(getDb(env), env);
     res.status(200).json({ ok: true, dispatched });
   } catch (err) {
     res.status(500).json({

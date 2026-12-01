@@ -56,7 +56,7 @@ import {
 } from "./oauth.js";
 import type { PlatformApp, RefreshResult } from "./actionTypes.js";
 import { dispatchPublish, publishDuePosts, settlePost } from "./publish.js";
-import { putMedia } from "./storage.js";
+import { isBlobUrl, mediaProxyUrl, putMedia } from "./storage.js";
 import {
   COLLECTIONS,
   PLATFORMS,
@@ -212,14 +212,18 @@ function serGroup(r: GroupDoc): GroupOut {
 }
 
 /**
- * Media references are directly servable URLs in this deployment: uploads
- * live in Vercel Blob (public "https://…" URLs), and the seeded library
+ * Media references are directly servable URLs in this deployment, with
+ * one exception: uploads live in the Vercel Blob store, which is
+ * configured for PRIVATE access, so a stored blob URL is served to the
+ * browser through the same-origin /api/media proxy instead of handed
+ * out raw (a raw private blob URL would not load). The seeded library
  * videos are static files served from client/public/ ("/library/…").
- * Anything else is not a URL we can serve, so it resolves to null — same
- * contract as the original.
+ * Anything else is not a URL we can serve, so it resolves to null —
+ * same contract as the original.
  */
 function blobUrl(key: string | null): string | null {
   if (!key) return null;
+  if (isBlobUrl(key)) return mediaProxyUrl(key);
   if (key.startsWith("https://") || key.startsWith("/")) return key;
   return null;
 }
@@ -1281,12 +1285,14 @@ export const Actions: Record<string, ActionDef> = {
     handler: async (db, args, env): Promise<{ blobKey: string; url: string | null }> => {
       const user = await requireUser(db, args.sessionToken);
       void user;
-      // Vercel Blob replaces the Muse blob store; the returned public
-      // URL is stored as the media reference, exactly what the original
-      // stored as its blob key + URL pair.
+      // Vercel Blob replaces the Muse blob store. The store is private,
+      // so the returned URL is the same-origin /api/media proxy for the
+      // stored blob — never the raw blob URL, which would not load.
+      // The blob key itself stays the raw blob URL, exactly what the
+      // original stored as its blob key + URL pair.
       const bytes = b64ToBytes(args.dataBase64);
       const stored = await putMedia(env, bytes, args.mimeType);
-      return { blobKey: stored.blobKey, url: stored.url };
+      return { blobKey: stored.blobKey, url: blobUrl(stored.url) };
     },
   }),
 
@@ -1381,7 +1387,7 @@ export const Actions: Record<string, ActionDef> = {
       mode: z.enum(["draft", "queue", "schedule", "now"]),
       scheduledAt: z.string().nullable().default(null),
     }),
-    handler: async (db, args): Promise<{ id: number }> => {
+    handler: async (db, args, env): Promise<{ id: number }> => {
       const user = await requireUser(db, args.sessionToken);
       const channelRows = await channelsByIds(db, args.channelIds, user.id);
       if (channelRows.length === 0) {
@@ -1454,7 +1460,7 @@ export const Actions: Record<string, ActionDef> = {
           .set(target);
       }
       if (args.mode === "now") {
-        await dispatchPublish(db, id);
+        await dispatchPublish(db, id, env);
       }
       return { id };
     },
@@ -1587,7 +1593,7 @@ export const Actions: Record<string, ActionDef> = {
 
   publishPost: defineAction({
     request: z.object({ ...authField, id: z.number().int() }),
-    handler: async (db, args): Promise<Ok> => {
+    handler: async (db, args, env): Promise<Ok> => {
       const user = await requireUser(db, args.sessionToken);
       const post = await ownedPost(db, user, args.id);
       if (post.status === "publishing") {
@@ -1610,15 +1616,15 @@ export const Actions: Record<string, ActionDef> = {
         .collection(COLLECTIONS.posts)
         .doc(String(args.id))
         .update({ status: "publishing", updatedAt: Timestamp.now() });
-      await dispatchPublish(db, args.id);
+      await dispatchPublish(db, args.id, env);
       return okResponse;
     },
   }),
 
   publishDuePosts: defineAction({
     request: z.object({}),
-    handler: async (db): Promise<{ dispatched: number }> => {
-      return publishDuePosts(db);
+    handler: async (db, _args, env): Promise<{ dispatched: number }> => {
+      return publishDuePosts(db, env);
     },
   }),
 
