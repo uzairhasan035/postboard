@@ -11,9 +11,9 @@
 //   - query parameter: ?secret=<CRON_SECRET>
 // When CRON_SECRET is set, a request with neither is rejected.
 import type { VercelRequest, VercelResponse } from "@vercel/node";
-import { getDb } from "../../server/db";
-import { envFromProcess } from "../../server/env";
-import { publishDuePosts } from "../../server/publish";
+import { getDb } from "../../server/db.js";
+import { envFromProcess } from "../../server/env.js";
+import { publishDuePosts } from "../../server/publish.js";
 
 export default async function handler(
   req: VercelRequest,
