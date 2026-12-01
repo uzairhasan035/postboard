@@ -23,8 +23,8 @@ import type {
   Post as PostOut,
   PostTarget as TargetOut,
   Profile,
-} from "./actionTypes";
-import type { PostBoardEnv } from "./env";
+} from "./actionTypes.js";
+import type { PostBoardEnv } from "./env.js";
 import {
   Timestamp,
   getDb,
@@ -34,10 +34,10 @@ import {
   toIso,
   toIsoRequired,
   type Db,
-} from "./db";
-import { getGoogleClientId } from "./env";
-import { dispatchPublish, publishDuePosts, settlePost } from "./publish";
-import { putMedia } from "./storage";
+} from "./db.js";
+import { getGoogleClientId } from "./env.js";
+import { dispatchPublish, publishDuePosts, settlePost } from "./publish.js";
+import { putMedia } from "./storage.js";
 import {
   COLLECTIONS,
   PLATFORMS,
@@ -49,7 +49,7 @@ import {
   type PostDoc,
   type PostTargetDoc,
   type UserDoc,
-} from "./schema";
+} from "./schema.js";
 
 const platformEnum = z.enum(PLATFORMS);
 const postStatusEnum = z.enum(POST_STATUSES);
