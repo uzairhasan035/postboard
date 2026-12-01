@@ -67,7 +67,13 @@ export async function settlePost(db: Db, postId: number): Promise<void> {
 }
 
 type PublishOutcome =
-  | { ok: true; url: string }
+  | {
+      ok: true;
+      url: string;
+      /** Custom-thumbnail result, present only when the post carried one:
+       * whether thumbnails.set applied it, and why not when it didn't. */
+      thumbnail?: { applied: boolean; reason?: string };
+    }
   | { ok: false; reason: string };
 
 function captionFor(post: PostDoc, platform: string): string {
@@ -82,6 +88,79 @@ function captionFor(post: PostDoc, platform: string): string {
     // fall through to the main caption
   }
   return post.content;
+}
+
+/** Applies the post's custom thumbnail to a freshly uploaded YouTube
+ * video with thumbnails.set. Returns null when the post carries no
+ * thumbnail. YouTube takes JPG, PNG or GIF up to 2 MB, and the call
+ * needs the youtube.upload scope — the same scope the upload itself
+ * already uses, so no extra sign-in is needed. A 404 means the video
+ * isn't visible to the API yet, so it waits a few seconds and tries
+ * once more before giving up. */
+async function setYouTubeThumbnail(
+  token: string,
+  videoId: string,
+  post: PostDoc,
+): Promise<{ applied: boolean; reason?: string } | null> {
+  const thumbRef = post.thumbnailBlobKey ?? null;
+  if (!thumbRef || !thumbRef.startsWith("https://")) return null;
+  let bytes: Uint8Array;
+  let mime = post.thumbnailMime ?? "";
+  try {
+    const res = await fetch(thumbRef, { signal: AbortSignal.timeout(60_000) });
+    if (!res.ok) {
+      return {
+        applied: false,
+        reason: `the thumbnail file could not be downloaded (HTTP ${res.status})`,
+      };
+    }
+    const ct = res.headers.get("content-type");
+    if (!mime && ct) mime = ct;
+    bytes = new Uint8Array(await res.arrayBuffer());
+  } catch {
+    return {
+      applied: false,
+      reason: "the thumbnail file could not be downloaded",
+    };
+  }
+  if (mime !== "image/jpeg" && mime !== "image/png" && mime !== "image/gif") {
+    return {
+      applied: false,
+      reason: `YouTube only takes JPG, PNG or GIF thumbnails (this one is ${mime || "an unknown type"})`,
+    };
+  }
+  if (bytes.length > 2_000_000) {
+    return {
+      applied: false,
+      reason: `the thumbnail is ${(bytes.length / 1_000_000).toFixed(1)} MB — YouTube's limit is 2 MB`,
+    };
+  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const set = await fetch(
+      `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(videoId)}`,
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": mime,
+        },
+        body: bytes,
+        signal: AbortSignal.timeout(60_000),
+      },
+    );
+    if (set.ok) return { applied: true };
+    const detail = await set.text().catch(() => "");
+    if (set.status === 404 && attempt === 0) {
+      // The video can take a moment to become visible to the API.
+      await new Promise((r) => setTimeout(r, 8_000));
+      continue;
+    }
+    return {
+      applied: false,
+      reason: `YouTube refused the thumbnail (${set.status}${detail ? ` — ${detail.slice(0, 200)}` : ""})`,
+    };
+  }
+  return { applied: false, reason: "YouTube refused the thumbnail" };
 }
 
 /** Uploads the post's video to the connected YouTube channel for real. */
@@ -178,7 +257,15 @@ async function publishToYouTube(
       reason: `Not posted: the YouTube upload did not finish (${up.status}). Try publishing again.`,
     };
   }
-  return { ok: true, url: `https://www.youtube.com/watch?v=${uj.id}` };
+  // The video is live — now apply the custom thumbnail, when the post
+  // carries one. A thumbnail failure never un-publishes the video; it
+  // is reported on the target instead (see dispatchPublish).
+  const thumbnail = await setYouTubeThumbnail(token, uj.id, post);
+  return {
+    ok: true,
+    url: `https://www.youtube.com/watch?v=${uj.id}`,
+    ...(thumbnail ? { thumbnail } : {}),
+  };
 }
 
 /**
@@ -203,10 +290,22 @@ export async function dispatchPublish(db: Db, postId: number): Promise<void> {
     if (t.platform === "youtube" && post) {
       const outcome = await publishToYouTube(db, post, t);
       if (outcome.ok) {
+        // The post result states plainly whether the custom thumbnail
+        // went on: a failure is written onto the target's note, where
+        // the Sent card shows it, so a published video never silently
+        // claims a thumbnail it doesn't have. An existing note is kept.
+        let note = t.note ?? null;
+        if (outcome.thumbnail) {
+          const thumbLine = outcome.thumbnail.applied
+            ? "Custom thumbnail applied to the YouTube video."
+            : `⚠️ Video published, but the custom thumbnail could not be applied: ${outcome.thumbnail.reason ?? "YouTube refused it"}. Set it in YouTube Studio.`;
+          note = [note, thumbLine].filter(Boolean).join(" ");
+        }
         await ref.update({
           status: "published",
           externalUrl: outcome.url,
           error: null,
+          note,
           publishedAt: Timestamp.now(),
         });
       } else {

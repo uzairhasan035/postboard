@@ -116,6 +116,11 @@ export interface Post {
   mediaBlobUrl: string | null;
   mediaMime: string | null;
   mediaName: string | null;
+  /** Custom YouTube thumbnail, when one was attached in the composer:
+   * the Blob URL plus the file's type and name. Null when none. */
+  thumbnailBlobUrl: string | null;
+  thumbnailMime: string | null;
+  thumbnailName: string | null;
   linkUrl: string;
   firstComment: string;
   libraryItemId: number | null;

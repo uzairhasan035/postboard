@@ -5006,6 +5006,9 @@ export function App() {
   const [firstComment, setFirstComment] = useState("");
   const [mediaUrl, setMediaUrl] = useState("");
   const [media, setMedia] = useState<MediaState>(null);
+  const [thumbnail, setThumbnail] = useState<MediaState>(null);
+  const [uploadingThumb, setUploadingThumb] = useState(false);
+  const thumbFileRef = useRef<HTMLInputElement>(null);
   const [libraryItemId, setLibraryItemId] = useState<number | null>(null);
   const [libNoFile, setLibNoFile] = useState(false);
   const [selected, setSelected] = useState<number[]>([]);
@@ -5103,6 +5106,41 @@ export function App() {
     e.target.value = "";
   }
 
+  /** Custom YouTube thumbnail: JPG, PNG or GIF, under YouTube's 2 MB
+   * limit — uploaded to Blob the same way as the video, then applied
+   * with thumbnails.set after the video goes out. */
+  async function handleThumbnailFile(file: File) {
+    if (file.type !== "image/jpeg" && file.type !== "image/png" && file.type !== "image/gif") {
+      setFormError("That isn't a JPG, PNG or GIF image — YouTube only takes those as thumbnails.");
+      return;
+    }
+    if (file.size > 2_000_000) {
+      setFormError("That thumbnail is over 2 MB — YouTube's limit. Shrink it or export it smaller first.");
+      return;
+    }
+    setFormError("");
+    setUploadingThumb(true);
+    try {
+      const { dataBase64, mimeType } = await fileToBase64(file);
+      const res = await uploadMut.mutateAsync({
+        dataBase64,
+        mimeType: mimeType || file.type,
+        filename: file.name,
+      });
+      setThumbnail({ blobKey: res.blobKey, mime: mimeType || file.type, name: file.name, url: res.url });
+    } catch {
+      // onError already surfaced the message
+    } finally {
+      setUploadingThumb(false);
+    }
+  }
+
+  function onThumbnailInput(e: ChangeEvent<HTMLInputElement>) {
+    const f = e.target.files?.[0];
+    if (f) void handleThumbnailFile(f);
+    e.target.value = "";
+  }
+
   function onDrop(e: DragEvent) {
     e.preventDefault();
     const f = e.dataTransfer.files?.[0];
@@ -5118,6 +5156,7 @@ export function App() {
     setFirstComment("");
     setMediaUrl("");
     setMedia(null);
+    setThumbnail(null);
     setLibraryItemId(null);
     setLibNoFile(false);
     setScheduleInput("");
@@ -5144,6 +5183,11 @@ export function App() {
     setMedia(
       p.mediaBlobUrl || p.mediaName
         ? { blobKey: null, mime: p.mediaMime, name: p.mediaName, url: p.mediaBlobUrl }
+        : null,
+    );
+    setThumbnail(
+      p.thumbnailBlobUrl || p.thumbnailName
+        ? { blobKey: null, mime: p.thumbnailMime, name: p.thumbnailName, url: p.thumbnailBlobUrl }
         : null,
     );
     setLibraryItemId(p.libraryItemId);
@@ -5332,6 +5376,16 @@ export function App() {
     onError: (e) => setFormError(e instanceof Error ? e.message : "Could not add the tag."),
   });
 
+  /** The Thumbnail field applies when a YouTube channel is picked and
+   * the attached media is a video — only then does the thumbnail go
+   * anywhere, so the field stays hidden for images and other platforms. */
+  function youtubeThumbnailApplies() {
+    if (!(media?.mime ?? "").startsWith("video/")) return false;
+    return selected.some(
+      (id) => channels.find((c) => c.id === id)?.platform === "youtube",
+    );
+  }
+
   function composerPayload(mode: "draft" | "queue" | "schedule" | "now") {
     return {
       title: title.trim(),
@@ -5342,6 +5396,9 @@ export function App() {
       mediaBlobKey: media?.blobKey ?? null,
       mediaMime: media?.mime ?? null,
       mediaName: media?.name ?? null,
+      thumbnailBlobKey: youtubeThumbnailApplies() ? thumbnail?.blobKey ?? null : null,
+      thumbnailMime: youtubeThumbnailApplies() ? thumbnail?.mime ?? null : null,
+      thumbnailName: youtubeThumbnailApplies() ? thumbnail?.name ?? null : null,
       linkUrl: linkUrl.trim(),
       firstComment: firstComment.trim(),
       libraryItemId,
@@ -8760,6 +8817,59 @@ export function App() {
                           className="mt-1 w-full rounded-lg border border-[#3a3a3a] bg-[#262626] px-3 py-2 text-sm text-zinc-100 [color-scheme:dark]"
                         />
                       </label>
+                    ) : null}
+
+                    {/* Thumbnail — shown when a YouTube channel is picked
+                     * and a video is attached. The thumbnail is set inside
+                     * PostBoard when the video goes out; without one,
+                     * YouTube picks an auto frame. */}
+                    {youtubeThumbnailApplies() ? (
+                      <div className="rounded-xl border border-[#2b2b2b] bg-[#262626] p-4">
+                        <p className="text-sm font-bold text-zinc-100">Thumbnail</p>
+                        <p className="mt-0.5 text-xs text-zinc-500">
+                          Custom thumbnail for YouTube — shown on the video instead of an auto frame. JPG or PNG, 1280×720, under 2 MB.
+                        </p>
+                        {thumbnail ? (
+                          <div className="mt-3 flex items-start gap-3">
+                            {thumbnail.url ? (
+                              <img src={thumbnail.url} alt="" className="aspect-video w-32 shrink-0 rounded-md object-cover" />
+                            ) : null}
+                            <span className="min-w-0">
+                              <span className="block truncate text-xs font-medium text-zinc-200">
+                                {thumbnail.name ?? "Thumbnail"}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setThumbnail(null)}
+                                className="mt-1 text-xs font-semibold text-red-400"
+                              >
+                                Remove
+                              </button>
+                            </span>
+                          </div>
+                        ) : (
+                          <div className="mt-3">
+                            <button
+                              type="button"
+                              onClick={() => thumbFileRef.current?.click()}
+                              className="min-h-9 rounded-lg border border-[#3a3a3a] px-3 text-sm font-semibold text-zinc-100 hover:bg-white/5"
+                            >
+                              Choose thumbnail image
+                            </button>
+                            {uploadingThumb ? (
+                              <p className="mt-1.5 text-xs text-zinc-400">Uploading…</p>
+                            ) : null}
+                          </div>
+                        )}
+                        <input
+                          ref={thumbFileRef}
+                          type="file"
+                          accept="image/jpeg,image/png,image/gif"
+                          className="hidden"
+                          aria-label="Upload custom YouTube thumbnail"
+                          onChange={onThumbnailInput}
+                        />
+                      </div>
                     ) : null}
 
                     <div className="grid gap-3 sm:grid-cols-2">

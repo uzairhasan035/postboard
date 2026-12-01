@@ -111,6 +111,15 @@ export interface PostDoc {
   mediaBlobKey: string | null;
   mediaMime: string | null;
   mediaName: string | null;
+  /** Custom YouTube thumbnail for this post: the image file in Blob,
+   * same contract as mediaBlobKey. Set in the composer when a YouTube
+   * channel is picked and a video is attached; applied with
+   * thumbnails.set after the video upload. Null = no custom thumbnail.
+   * Posts saved before thumbnail support have no fields here — read
+   * them with `?? null`. */
+  thumbnailBlobKey: string | null;
+  thumbnailMime: string | null;
+  thumbnailName: string | null;
   linkUrl: string;
   firstComment: string;
   libraryItemId: number | null;
