@@ -8,9 +8,9 @@
 // that name/title exists yet, so re-running never duplicates data or
 // overwrites edits.
 import type { VercelRequest, VercelResponse } from "@vercel/node";
-import { getDb } from "../server/db";
-import { envFromProcess } from "../server/env";
-import { ensureSeed } from "../server/seed";
+import { getDb } from "../server/db.js";
+import { envFromProcess } from "../server/env.js";
+import { ensureSeed } from "../server/seed.js";
 
 export default async function handler(
   req: VercelRequest,
