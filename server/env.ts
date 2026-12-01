@@ -20,8 +20,8 @@
 //                            sends it as a header or ?secret= (secret)
 //   OPENAI_API_KEY         — optional, enables the AI Assistant
 //   OPENAI_MODEL           — optional, defaults to gpt-4o-mini
-import type { Db } from "./db";
-import { COLLECTIONS } from "./schema";
+import type { Db } from "./db.js";
+import { COLLECTIONS } from "./schema.js";
 
 export interface PostBoardEnv {
   FIREBASE_PROJECT_ID?: string;
