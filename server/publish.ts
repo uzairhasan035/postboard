@@ -11,12 +11,12 @@
 // Next Available slots and the 15-minute auto-publisher all behave exactly
 // as in the original; only the final hand-off to the platforms differs,
 // and the README says so plainly.
-import { Timestamp, toDate, type Db } from "./db";
+import { Timestamp, toDate, type Db } from "./db.js";
 import {
   COLLECTIONS,
   type PostDoc,
   type PostTargetDoc,
-} from "./schema";
+} from "./schema.js";
 
 export const NO_PUBLISHER_REASON =
   "Not posted: this standalone copy has no connected publishing agent. In the Muse version of PostBoard, your Muse agent posts through your connected accounts; this Vercel copy holds no platform logins, so it cannot post for real.";
