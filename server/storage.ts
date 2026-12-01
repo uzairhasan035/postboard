@@ -10,7 +10,7 @@
 // seeded library videos are NOT in Blob: they are static files in
 // client/public/library/, served by Vercel directly.
 import { put } from "@vercel/blob";
-import type { PostBoardEnv } from "./env";
+import type { PostBoardEnv } from "./env.js";
 
 export async function putMedia(
   env: PostBoardEnv,
