@@ -4,7 +4,7 @@ import { fileToBase64 } from "./lib/fileToBase64";
 import { api, readSessionToken, storeSessionToken, type ApiResponse } from "./api";
 import type { Actions } from "./lib/actionTypes";
 
-const FIELDS = { setGoogleClientId: { clientId: { maxLength: 200 } }, createGroup: { name: { maxLength: 120 } }, renameGroup: { name: { maxLength: 120 } } } as const;
+const FIELDS = { setGoogleClientId: { clientId: { maxLength: 200 } }, createGroup: { name: { maxLength: 120 } }, renameGroup: { name: { maxLength: 120 } }, savePlatformApp: { clientId: { maxLength: 300 }, clientSecret: { maxLength: 500 } } } as const;
 import leonidaLogo from "./assets/leonida-nights-logo.png";
 import whwLogo from "./assets/what-happens-when-logo.png";
 
@@ -2223,23 +2223,23 @@ function AppsView({
   channels,
   onGo,
   onViewCalendar,
+  onConnectChannel,
 }: {
   channels: Channel[];
   onGo: (view: View) => void;
   onViewCalendar?: (ch: Channel) => void;
+  onConnectChannel?: (ch: Channel) => void;
 }) {
   const queryClient = useQueryClient();
   const [expanded, setExpanded] = useState<string | null>(null);
-  const connectMut = useMutation({
-    mutationFn: api.setChannelConnected,
+  const disconnectMut = useMutation({
+    mutationFn: api.disconnectChannel,
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["dashboard"] }),
   });
-  const verifyMut = useMutation({
-    mutationFn: api.requestChannelConnection,
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["dashboard"] }),
-  });
+  const { refresh, refreshing, toast } = useConnectionRefresh(onConnectChannel);
   return (
     <section aria-label="Apps and Integrations" className="space-y-4">
+      {toast}
       <div className={ORG_CARD}>
         <h2 className="font-display text-base font-bold text-zinc-100">Connected platforms</h2>
         <p className="mt-1 text-sm text-zinc-400">
@@ -2285,14 +2285,15 @@ function AppsView({
                       {mine.map((ch) => (
                         <li key={ch.id} className="flex flex-wrap items-center gap-2 py-2.5">
                           <ChannelAvatar channel={ch} size={30} />
-                          <span className="min-w-0 flex-1 text-sm text-zinc-100">{ch.displayName || ch.handle} <span className={ch.connected ? "text-[#a9dd8e]" : "text-[#e8a13a]"}>· {ch.connected ? "Connected" : "Not connected"}</span></span>
+                          <span className="min-w-0 flex-1 text-sm text-zinc-100">{ch.displayName || ch.handle} <span className={ch.connected ? "text-[#a9dd8e]" : "text-[#e8a13a]"}>· {ch.connected ? (ch.oauthConnected ? "Connected · verified" : "Connected · not verified") : "Not connected"}</span></span>
                           {onViewCalendar ? (
                             <button type="button" onClick={() => onViewCalendar(ch)} className="min-h-8 rounded-md border border-[#3a3a3a] px-2.5 text-xs font-semibold text-zinc-100">View calendar</button>
                           ) : null}
+                          <button type="button" disabled={refreshing} onClick={() => refresh(ch)} className="min-h-8 rounded-md border border-[#3a3a3a] px-2.5 text-xs font-semibold text-zinc-100 disabled:opacity-50">{refreshing ? "Checking…" : "Refresh"}</button>
                           {ch.connected ? (
-                            <button type="button" onClick={() => connectMut.mutate({ id: ch.id, connected: false })} className="min-h-8 rounded-md px-2.5 text-xs font-semibold text-red-300">Disconnect</button>
+                            <button type="button" onClick={() => disconnectMut.mutate({ id: ch.id })} className="min-h-8 rounded-md px-2.5 text-xs font-semibold text-red-300">Disconnect</button>
                           ) : (
-                            <button type="button" disabled={verifyMut.isPending} onClick={() => verifyMut.mutate({ id: ch.id })} className="min-h-8 rounded-md bg-[#a9dd8e] px-2.5 text-xs font-bold text-[#14240c] disabled:opacity-50">Connect</button>
+                            <button type="button" onClick={() => (onConnectChannel ? onConnectChannel(ch) : onGo("channels"))} className="min-h-8 rounded-md bg-[#a9dd8e] px-2.5 text-xs font-bold text-[#14240c]">Connect</button>
                           )}
                         </li>
                       ))}
@@ -2408,7 +2409,7 @@ function ReferView() {
 /* ---------- Connect a New Channel modal ---------- */
 
 const CONNECT_TILES: { key: string; name: string; kind: string }[] = [
-  { key: "instagram", name: "Instagram", kind: "Business, Creator, or Personal" },
+  { key: "instagram", name: "Instagram", kind: "Business or Creator" },
   { key: "threads", name: "Threads", kind: "Profile" },
   { key: "linkedin", name: "LinkedIn", kind: "Page or Profile" },
   { key: "facebook", name: "Facebook", kind: "Page or Group" },
@@ -2422,24 +2423,668 @@ const CONNECT_SUPPORTED: Partial<Record<string, Platform>> = {
   youtube: "youtube", tiktok: "tiktok", x: "x",
 };
 
-function ConnectChannelModal({ channelCount, connectedCount, onClose, initialKey }: { channelCount: number; connectedCount: number; onClose: () => void; initialKey?: string | null }) {
+/** Real OAuth sign-in is built for YouTube and the Meta platforms
+ * (Instagram, Facebook, Threads). LinkedIn, TikTok and X still use the
+ * add-by-name flow and stay Not connected, with the note saying so. */
+const CONNECT_OAUTH_ENABLED: Record<string, boolean> = {
+  youtube: true,
+  instagram: true,
+  facebook: true,
+  threads: true,
+  linkedin: false,
+  tiktok: false,
+  x: false,
+};
+
+function LegacyChannelNameForm({
+  tile,
+  onDone,
+}: {
+  tile: (typeof CONNECT_TILES)[number];
+  onDone: () => void;
+}) {
   const queryClient = useQueryClient();
-  const [connectTile, setConnectTile] = useState<(typeof CONNECT_TILES)[number] | null>(() => CONNECT_TILES.find((t) => t.key === initialKey) ?? null);
-  const [connectName, setConnectName] = useState("");
-  const [connectError, setConnectError] = useState("");
+  const [name, setName] = useState("");
+  const [error, setError] = useState("");
   const addMut = useMutation({
     mutationFn: api.addChannel,
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
-      onClose();
+      onDone();
     },
-    onError: (e) => setConnectError(e instanceof Error ? e.message : "Could not add the channel."),
+    onError: (e) => setError(e instanceof Error ? e.message : "Could not add the channel."),
+  });
+  const platform = CONNECT_SUPPORTED[tile.key];
+  if (!platform) return null;
+  return (
+    <form
+      className="mt-5"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (!name.trim()) {
+          setError("Give the account a name first.");
+          return;
+        }
+        addMut.mutate({ platform, handle: name.trim(), displayName: name.trim(), groupId: null, connected: false });
+      }}
+    >
+      <label className="block">
+        <span className="text-sm font-medium text-zinc-200">Account / channel name</span>
+        <input
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          maxLength={120}
+          placeholder="e.g. My Page"
+          aria-label="Account name for the new channel"
+          className="mt-1.5 w-full rounded-lg border border-[#3a3a3a] bg-[#141414] px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-[#a9dd8e] focus:outline-none"
+        />
+      </label>
+      <p className="mt-2 text-sm leading-relaxed text-zinc-400">
+        Real sign-in for {tile.name} isn&apos;t built into PostBoard yet — right now only YouTube, Instagram, Facebook and Threads connect for real. You can add this channel by name; it stays Not connected (posts to it will fail) until real {tile.name} sign-in arrives.
+      </p>
+      {error ? <p role="alert" className="mt-2 text-sm font-medium text-red-400">{error}</p> : null}
+      <button type="submit" disabled={addMut.isPending} className="mt-4 min-h-10 rounded-lg bg-[#a9dd8e] px-4 text-sm font-bold text-[#14240c] disabled:opacity-50">
+        Add {tile.name} channel
+      </button>
+    </form>
+  );
+}
+
+/* ----- Real platform sign-in (OAuth) -----
+   Connecting is a real sign-in on the platform itself: the owner first
+   creates one developer app per platform (the exact steps are shown in
+   the panel below) and saves its Client ID + Secret in PostBoard; after
+   that, Connect opens the platform's own approval page and the channel
+   is added — with its real name and picture — only when the platform
+   confirms the sign-in. Nothing here can mark a channel Connected on
+   its own. */
+
+// Where the platform sends the browser back after the sign-in: this
+// deployment's /api/oauth/callback endpoint, which exchanges the code
+// on the server and then returns the browser to the app.
+const OAUTH_REDIRECT_PATH = "/api/oauth/callback";
+function oauthRedirectUri(): string {
+  return OAUTH_REDIRECT_PATH
+    ? `${window.location.origin}${OAUTH_REDIRECT_PATH}`
+    : `${window.location.origin}${window.location.pathname}`;
+}
+
+const PLATFORM_SCOPES: Record<string, string> = {
+  youtube: "youtube.upload · youtube.readonly",
+  instagram: "instagram_business_basic · instagram_business_content_publish",
+  threads: "threads_basic · threads_content_publish",
+  linkedin: "openid · profile · w_member_social",
+  facebook: "pages_show_list · pages_read_engagement · pages_manage_posts · publish_to_groups",
+  tiktok: "user.info.basic · video.upload · video.publish",
+  x: "tweet.read · tweet.write · users.read · offline.access",
+};
+
+interface PlatformSetupInfo {
+  consoleName: string;
+  consoleUrl: string;
+  steps: string[];
+  note?: string;
+}
+
+const PLATFORM_SETUP: Record<string, PlatformSetupInfo> = {
+  youtube: {
+    consoleName: "Google Cloud Console",
+    consoleUrl: "https://console.cloud.google.com/apis/credentials",
+    steps: [
+      "Open the Google Cloud Console and pick the PostBoard project (the same project you used for Sign in with Google is fine), or create a new one.",
+      "Go to APIs & Services → Library and enable the YouTube Data API v3.",
+      "Go to APIs & Services → Credentials → Create credentials → OAuth client ID → Web application. If Google asks for a consent screen first, set the app name to PostBoard and add your email.",
+      "Under “Authorized redirect URIs”, add the exact Return address shown below — character for character.",
+      "Copy the Client ID and Client secret into the boxes below and tap Save.",
+    ],
+    note: "Until Google verifies your app, its sign-in screen shows an “unverified app” warning — choose “Advanced → Go to PostBoard”. It is your own app, so that is expected.",
+  },
+  facebook: {
+    consoleName: "Meta for Developers",
+    consoleUrl: "https://developers.facebook.com/apps/",
+    steps: [
+      "Open Meta for Developers and choose Create App. Pick “Other” as the use case and “Business” as the app type, and name it PostBoard.",
+      "In the app dashboard, add the Facebook Login product (Add product → Facebook Login → Set up).",
+      "Open Facebook Login → Settings and paste the exact Return address below into “Valid OAuth redirect URIs”, then Save.",
+      "Open Settings → Basic and copy the App ID and App Secret into the boxes below, then Save here.",
+    ],
+    note: "While the Meta app is in Development mode, only people with a role in the app (Admin / Developer / Tester) can sign in. Posting to a Page also needs Meta's App Review for the pages_manage_posts permission — the sign-in itself works before that; Page posting unlocks once Meta approves it.",
+  },
+  instagram: {
+    consoleName: "Meta for Developers",
+    consoleUrl: "https://developers.facebook.com/apps/",
+    steps: [
+      "The Instagram account must be a Business or Creator account — switch for free in Instagram → Settings → Account type and tools. Instagram's sign-in API does not accept Personal accounts.",
+      "Open Meta for Developers and choose Create App, then add the Instagram product and choose “API setup with Instagram login”.",
+      "In the Instagram login settings, paste the exact Return address below as the OAuth redirect URI and Save.",
+      "Copy the Instagram app ID and Instagram app secret shown there into the boxes below, then Save here.",
+    ],
+    note: "While the Meta app is in Development mode, only Instagram accounts added as testers in the app can sign in. Publishing needs the instagram_business_content_publish permission, which Meta grants after App Review.",
+  },
+  threads: {
+    consoleName: "Meta for Developers",
+    consoleUrl: "https://developers.facebook.com/apps/",
+    steps: [
+      "Open Meta for Developers and choose Create App (you can reuse the same Meta app as Facebook/Instagram), then add the Threads API product.",
+      "Open the Threads API settings and paste the exact Return address below as the Redirect Callback URL, then Save.",
+      "Copy the Threads app ID and Threads app secret shown in those settings into the boxes below, then Save here.",
+    ],
+    note: "While the Meta app is in Development mode, the Threads account must be added as a Threads Tester in the app and accept the invite in Threads → Settings → Account → Website permissions. Posting needs the threads_content_publish permission after App Review.",
+  },
+  linkedin: {
+    consoleName: "LinkedIn Developers",
+    consoleUrl: "https://www.linkedin.com/developers/apps",
+    steps: [
+      "Open LinkedIn Developers and choose Create app. LinkedIn asks you to associate a LinkedIn Page — use your Page, or create a simple one first.",
+      "On the app's Products tab, add “Sign In with LinkedIn using OpenID Connect” and “Share on LinkedIn”.",
+      "On the Auth tab, paste the exact Return address below under “Authorized redirect URLs for this app” and Save.",
+      "Copy the Client ID and Client Secret from the Auth tab into the boxes below, then Save here.",
+    ],
+    note: "Profile posting works with the products above. Posting to a Company Page needs LinkedIn's Community Management API product, which LinkedIn approves separately — until then, Page channels connect but Page posts are rejected by LinkedIn.",
+  },
+  tiktok: {
+    consoleName: "TikTok for Developers",
+    consoleUrl: "https://developers.tiktok.com/apps",
+    steps: [
+      "Open TikTok for Developers and choose Manage apps → Connect an app, and name it PostBoard.",
+      "Add the Login Kit product and the Content Posting API product.",
+      "In Login Kit settings, paste the exact Return address below as the Redirect URI. TikTok requires the address to be https and the domain to match the app's verified website/domain in App info — set those to this site's address too.",
+      "Copy the Client key and Client secret from the app's credentials into the boxes below, then Save here.",
+    ],
+    note: "TikTok audits apps before the Content Posting API can publish publicly — until your app passes audit, TikTok only allows posts set to private. The sign-in and account connection work before the audit.",
+  },
+  x: {
+    consoleName: "X Developer Portal",
+    consoleUrl: "https://developer.x.com/en/portal/dashboard",
+    steps: [
+      "Open the X Developer Portal, create a Project and an App inside it, and name the app PostBoard.",
+      "In the app, open Settings → User authentication settings → Set up: turn on OAuth 2.0, choose “Web App” as the type of app.",
+      "Set the Callback / Redirect URL to the exact Return address below, and the Website URL to this site's address, then Save.",
+      "Open Keys and tokens and copy the OAuth 2.0 Client ID and Client Secret into the boxes below, then Save here.",
+    ],
+    note: "Signing in works on X's Free API tier, but X only lets apps post when the project is on a paid tier (Basic or higher) — if posting is rejected by X, that is the reason.",
+  },
+};
+
+export interface RefreshFeedback {
+  ok: boolean;
+  title: string;
+  message: string;
+  at: string;
+  channel: Channel | null;
+}
+
+/** Visible result card for a connection refresh — success with a
+ * timestamp, or the real error with a Reconnect action. */
+function ConnectionToast({
+  fb,
+  onClose,
+  onReconnect,
+}: {
+  fb: RefreshFeedback;
+  onClose: () => void;
+  onReconnect?: (ch: Channel) => void;
+}) {
+  useEffect(() => {
+    const t = window.setTimeout(onClose, 20000);
+    return () => window.clearTimeout(t);
+  }, [fb, onClose]);
+  return (
+    <div
+      role="status"
+      className="fixed bottom-5 left-1/2 z-[80] w-[min(480px,92vw)] -translate-x-1/2 rounded-2xl bg-[#232323] p-4 shadow-2xl ring-1 ring-white/15"
+    >
+      <div className="flex items-start gap-3">
+        <span
+          aria-hidden
+          className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-sm font-black ${
+            fb.ok ? "bg-[#a9dd8e] text-[#14240c]" : "bg-[#e88f7a] text-[#2b130d]"
+          }`}
+        >
+          {fb.ok ? "✓" : "!"}
+        </span>
+        <div className="min-w-0 flex-1">
+          <p className="text-sm font-bold text-zinc-100">{fb.title}</p>
+          <p className="mt-0.5 text-sm leading-relaxed text-zinc-300">{fb.message}</p>
+          <p className="mt-1 text-xs text-zinc-500">
+            Checked {new Date(fb.at).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit", hour12: true })}
+          </p>
+        </div>
+        <button type="button" onClick={onClose} aria-label="Dismiss" className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/5">
+          ✕
+        </button>
+      </div>
+      {!fb.ok && fb.channel && onReconnect ? (
+        <button
+          type="button"
+          onClick={() => {
+            onReconnect(fb.channel as Channel);
+            onClose();
+          }}
+          className="mt-3 min-h-9 rounded-lg bg-[#a9dd8e] px-3.5 text-sm font-bold text-[#14240c]"
+        >
+          Reconnect {fb.channel.displayName || fb.channel.handle}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+/** Shared Refresh Connection behaviour: runs the real server-side check
+ * and always surfaces the outcome (toast + dashboard refresh). */
+function useConnectionRefresh(onReconnect?: (ch: Channel) => void) {
+  const queryClient = useQueryClient();
+  const [fb, setFb] = useState<RefreshFeedback | null>(null);
+  const pendingChannel = useRef<Channel | null>(null);
+  const mut = useMutation({
+    mutationFn: api.refreshChannelConnection,
+    onSuccess: (r) => {
+      void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      const ch = pendingChannel.current;
+      const name = ch ? ch.displayName || ch.handle : "Channel";
+      setFb({
+        ok: r.status === "verified",
+        title:
+          r.status === "verified"
+            ? `${name} — connection verified`
+            : r.status === "expired"
+              ? `${name} — sign-in expired`
+              : r.status === "no_connection"
+                ? `${name} — no sign-in to check`
+                : `${name} — check didn't finish`,
+        message: r.message,
+        at: r.checkedAt,
+        channel: r.status === "verified" ? null : ch,
+      });
+    },
+    onError: (e) => {
+      const ch = pendingChannel.current;
+      setFb({
+        ok: false,
+        title: "Couldn't check the connection",
+        message: e instanceof Error ? e.message : "Something went wrong while checking. Try again.",
+        at: new Date().toISOString(),
+        channel: ch,
+      });
+    },
+  });
+  const refresh = (ch: Channel) => {
+    pendingChannel.current = ch;
+    mut.mutate({ id: ch.id });
+  };
+  const toast = fb ? (
+    <ConnectionToast fb={fb} onClose={() => setFb(null)} onReconnect={onReconnect} />
+  ) : null;
+  return { refresh, refreshing: mut.isPending, toast };
+}
+
+function PlatformOAuthPanel({
+  tile,
+  channel,
+  onDone,
+}: {
+  tile: (typeof CONNECT_TILES)[number];
+  channel?: Channel | null;
+  onDone: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const platform = CONNECT_SUPPORTED[tile.key];
+  const setup = PLATFORM_SETUP[tile.key];
+  const appsQ = useQuery({ queryKey: ["platform-apps"], queryFn: () => api.getPlatformApps({}) });
+  const dashQ = useQuery({ queryKey: ["dashboard"], queryFn: () => api.getDashboard({}) });
+  const appInfo = appsQ.data?.apps.find((a) => a.platform === platform) ?? null;
+  const configured = !!appInfo?.configured;
+  const [clientIdInput, setClientIdInput] = useState("");
+  const [secretInput, setSecretInput] = useState("");
+  const [saveMsg, setSaveMsg] = useState("");
+  const [saveError, setSaveError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [editApp, setEditApp] = useState(false);
+  const [phase, setPhase] = useState<"idle" | "starting" | "waiting" | "done" | "timeout">("idle");
+  const [startError, setStartError] = useState("");
+  const [fallbackUrl, setFallbackUrl] = useState("");
+  const [copied, setCopied] = useState(false);
+  const startedWith = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    if (appInfo?.clientId) setClientIdInput(appInfo.clientId);
+  }, [appInfo?.clientId]);
+
+  // While waiting for the platform sign-in (in the other tab), watch the
+  // dashboard: the channel counts as connected only when the server says
+  // the platform verified it.
+  useEffect(() => {
+    if (phase !== "waiting") return;
+    const startedAt = Date.now();
+    const iv = window.setInterval(() => {
+      void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      if (Date.now() - startedAt > 4 * 60_000) {
+        window.clearInterval(iv);
+        setPhase("timeout");
+      }
+    }, 3000);
+    return () => window.clearInterval(iv);
+  }, [phase, queryClient]);
+
+  const channelsNow = dashQ.data?.channels ?? [];
+  const targetNow = channel ? channelsNow.find((c) => c.id === channel.id) ?? null : null;
+  const newConnected = channelsNow.find(
+    (c) => c.platform === platform && c.oauthConnected && !startedWith.current.has(c.id),
+  );
+  const isDone = phase === "waiting" && (!!targetNow?.oauthConnected || !!newConnected);
+  useEffect(() => {
+    if (isDone) setPhase("done");
+  }, [isDone]);
+
+  if (!platform || !setup) {
+    return (
+      <p className="mt-5 text-sm leading-relaxed text-zinc-400">
+        {tile.name} isn&apos;t supported in PostBoard yet — your channels here are YouTube, Instagram, TikTok, Facebook, Threads, X and LinkedIn.
+      </p>
+    );
+  }
+
+  const saveApp = async () => {
+    setSaveError("");
+    setSaveMsg("");
+    if (!clientIdInput.trim()) {
+      setSaveError(`Paste the ${tile.key === "tiktok" ? "Client key" : "Client ID"} from your ${tile.name} app first.`);
+      return;
+    }
+    if (!appInfo?.hasSecret && !secretInput.trim()) {
+      setSaveError("Paste the app secret too — PostBoard needs both to run the sign-in. It is stored on the server only and never shown again.");
+      return;
+    }
+    setSaving(true);
+    try {
+      await api.savePlatformApp({
+        platform,
+        clientId: clientIdInput.trim(),
+        clientSecret: secretInput.trim() ? secretInput.trim() : undefined,
+      });
+      setSecretInput("");
+      setSaveMsg("Saved — you can connect accounts now.");
+      await queryClient.invalidateQueries({ queryKey: ["platform-apps"] });
+    } catch (e) {
+      setSaveError(e instanceof Error ? e.message : "Could not save the app details.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const removeApp = async () => {
+    setSaveError("");
+    setSaveMsg("");
+    setSaving(true);
+    try {
+      await api.removePlatformApp({ platform });
+      setSecretInput("");
+      await queryClient.invalidateQueries({ queryKey: ["platform-apps"] });
+      setSaveMsg("App details removed. Existing channel sign-ins stay stored but can't be renewed until you save the app again.");
+    } catch (e) {
+      setSaveError(e instanceof Error ? e.message : "Could not remove the app details.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const startConnect = async () => {
+    setStartError("");
+    setFallbackUrl("");
+    startedWith.current = new Set(
+      (dashQ.data?.channels ?? []).filter((c) => c.oauthConnected).map((c) => c.id),
+    );
+    const win = window.open("about:blank", "_blank");
+    setPhase("starting");
+    try {
+      const r = await api.startChannelOAuth({
+        platform,
+        channelId: channel?.id ?? null,
+        groupId: null,
+        redirectUri: oauthRedirectUri(),
+      });
+      if (win) {
+        win.location.href = r.authorizeUrl;
+      } else {
+        setFallbackUrl(r.authorizeUrl);
+      }
+      setPhase("waiting");
+    } catch (e) {
+      if (win) win.close();
+      setPhase("idle");
+      setStartError(e instanceof Error ? e.message : "Could not start the sign-in.");
+    }
+  };
+
+  const checkNow = async () => {
+    await queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+    if (phase === "timeout") setPhase("waiting");
+  };
+
+  const redirectUri = oauthRedirectUri();
+
+  return (
+    <div className="mt-5">
+      {channel ? (
+        <p className="text-sm text-zinc-400">
+          Connecting the existing channel <span className="font-semibold text-zinc-100">{channel.displayName || channel.handle}</span>
+          {channel.oauthConnected ? " — it is already signed in; connecting again replaces the saved sign-in." : "."}
+        </p>
+      ) : null}
+
+      {!configured ? (
+        <div className="mt-1 rounded-xl border border-[#2b2b2b] bg-[#191919] p-4">
+          <h3 className="font-display text-[15px] font-bold text-zinc-100">
+            One-time setup: create PostBoard&apos;s {tile.name} app
+          </h3>
+          <p className="mt-1 text-sm leading-relaxed text-zinc-400">
+            {tile.name} only lets an app you own sign users in — there is no way around this step, and PostBoard can&apos;t do it for you. It takes a few minutes, once per platform:
+          </p>
+          <ol className="mt-3 list-decimal space-y-2 pl-5 text-sm leading-relaxed text-zinc-300">
+            {setup.steps.map((s) => (
+              <li key={s.slice(0, 24)}>{s}</li>
+            ))}
+          </ol>
+          <p className="mt-3">
+            <a href={setup.consoleUrl} target="_blank" rel="noreferrer" className="text-sm font-semibold text-[#a9dd8e] hover:underline">
+              Open the {setup.consoleName} →
+            </a>
+          </p>
+          <div className="mt-4 space-y-3">
+            <div>
+              <span className="text-xs font-bold uppercase tracking-wide text-zinc-500">Return address (redirect URI) — paste exactly</span>
+              <div className="mt-1 flex items-center gap-2">
+                <code className="min-w-0 flex-1 truncate rounded-lg bg-[#101010] px-3 py-2 font-mono text-xs text-zinc-100 ring-1 ring-[#2b2b2b]">{redirectUri}</code>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(redirectUri).then(() => setCopied(true)).catch(() => setCopied(false));
+                  }}
+                  className="min-h-9 shrink-0 rounded-lg border border-[#3a3a3a] px-3 text-sm font-semibold text-zinc-100 hover:bg-white/5"
+                >
+                  {copied ? "Copied" : "Copy"}
+                </button>
+              </div>
+            </div>
+            <div>
+              <span className="text-xs font-bold uppercase tracking-wide text-zinc-500">Scopes PostBoard asks for</span>
+              <p className="mt-1 rounded-lg bg-[#101010] px-3 py-2 font-mono text-xs leading-relaxed text-zinc-200 ring-1 ring-[#2b2b2b]">{PLATFORM_SCOPES[tile.key]}</p>
+            </div>
+            {setup.note ? <p className="text-xs leading-relaxed text-zinc-500">{setup.note}</p> : null}
+          </div>
+          <div className="mt-4 grid gap-3 sm:grid-cols-2">
+            <label className="block">
+              <span className="text-sm font-medium text-zinc-200">{tile.key === "tiktok" ? "Client key" : "Client ID"}</span>
+              <input
+                value={clientIdInput}
+                onChange={(e) => setClientIdInput(e.target.value)}
+                {...FIELDS.savePlatformApp.clientId}
+                autoComplete="off"
+                placeholder={tile.key === "tiktok" ? "Your TikTok client key" : `Your ${tile.name} client ID`}
+                aria-label={`${tile.name} client ID`}
+                className="mt-1.5 w-full rounded-lg border border-[#3a3a3a] bg-[#141414] px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-[#a9dd8e] focus:outline-none"
+              />
+            </label>
+            <label className="block">
+              <span className="text-sm font-medium text-zinc-200">Client secret {appInfo?.hasSecret ? <span className="text-[#a9dd8e]">(saved — leave blank to keep it)</span> : null}</span>
+              <input
+                type="password"
+                value={secretInput}
+                onChange={(e) => setSecretInput(e.target.value)}
+                {...FIELDS.savePlatformApp.clientSecret}
+                autoComplete="off"
+                placeholder={appInfo?.hasSecret ? "Saved on the server" : `Your ${tile.name} client secret`}
+                aria-label={`${tile.name} client secret`}
+                className="mt-1.5 w-full rounded-lg border border-[#3a3a3a] bg-[#141414] px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-[#a9dd8e] focus:outline-none"
+              />
+            </label>
+          </div>
+          <p className="mt-2 text-xs leading-relaxed text-zinc-500">
+            The secret is stored on PostBoard&apos;s server only — it is never shown in the app or sent to your browser again. PostBoard never asks for your {tile.name} password.
+          </p>
+          {saveError ? <p role="alert" className="mt-2 text-sm font-medium text-red-400">{saveError}</p> : null}
+          {saveMsg ? <p className="mt-2 text-sm font-medium text-[#a9dd8e]">{saveMsg}</p> : null}
+          <div className="mt-3 flex flex-wrap gap-2">
+            <button type="button" disabled={saving} onClick={() => void saveApp()} className="min-h-10 rounded-lg bg-[#a9dd8e] px-4 text-sm font-bold text-[#14240c] disabled:opacity-50">
+              {saving ? "Saving…" : "Save app details"}
+            </button>
+            {appInfo?.clientId ? (
+              <button type="button" disabled={saving} onClick={() => void removeApp()} className="min-h-10 rounded-lg px-3 text-sm font-semibold text-red-300 hover:bg-white/5 disabled:opacity-50">
+                Remove app
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : phase === "done" ? (
+        <div className="rounded-xl border border-[#2f4a24] bg-[#1a2613] p-4">
+          <p className="text-sm font-bold text-[#cdeeb4]">
+            Connected — {(targetNow ?? newConnected)?.displayName || tile.name} is signed in and verified with {tile.name}.
+          </p>
+          <p className="mt-1 text-sm text-zinc-300">The channel now shows its real name and picture from {tile.name}, and posts to it can publish.</p>
+          <button type="button" onClick={onDone} className="mt-3 min-h-10 rounded-lg bg-[#a9dd8e] px-4 text-sm font-bold text-[#14240c]">
+            Done
+          </button>
+        </div>
+      ) : (
+        <div>
+          <p className="text-sm leading-relaxed text-zinc-400">
+            You&apos;ll sign in on {tile.name} itself and approve PostBoard — PostBoard never sees your password. When {tile.name} confirms, the channel is added with its real name and picture from {tile.name}.
+          </p>
+          {startError ? <p role="alert" className="mt-2 text-sm font-medium text-red-400">{startError}</p> : null}
+          {phase === "waiting" || phase === "starting" ? (
+            <div className="mt-4 rounded-xl border border-[#2b2b2b] bg-[#191919] p-4">
+              <p className="text-sm font-semibold text-zinc-100">Waiting for {tile.name}…</p>
+              <p className="mt-1 text-sm leading-relaxed text-zinc-400">
+                Finish the sign-in in the {tile.name} tab that opened, then come back here — this updates on its own when {tile.name} confirms.
+              </p>
+              {fallbackUrl ? (
+                <p className="mt-2 text-sm">
+                  The tab didn&apos;t open?{" "}
+                  <a href={fallbackUrl} target="_blank" rel="noreferrer" className="font-semibold text-[#a9dd8e] hover:underline">
+                    Open the {tile.name} sign-in →
+                  </a>
+                </p>
+              ) : null}
+              <button type="button" onClick={() => void checkNow()} className="mt-3 min-h-9 rounded-lg border border-[#3a3a3a] px-3.5 text-sm font-semibold text-zinc-100 hover:bg-white/5">
+                Check now
+              </button>
+            </div>
+          ) : (
+            <>
+              {phase === "timeout" ? (
+                <p className="mt-3 text-sm text-[#e8a13a]">Still no confirmation from {tile.name}. If you finished signing in, tap Check now; otherwise start again.</p>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => void startConnect()}
+                className="mt-4 min-h-11 rounded-lg bg-[#a9dd8e] px-5 text-sm font-bold text-[#14240c] hover:bg-[#b9e79e]"
+              >
+                {channel?.oauthConnected ? `Reconnect with ${tile.name}` : `Connect with ${tile.name}`}
+              </button>
+              {phase === "timeout" ? (
+                <button type="button" onClick={() => void checkNow()} className="ml-2 min-h-11 rounded-lg border border-[#3a3a3a] px-4 text-sm font-semibold text-zinc-100 hover:bg-white/5">
+                  Check now
+                </button>
+              ) : null}
+            </>
+          )}
+          <p className="mt-3 text-xs text-zinc-500">
+            App saved ✓ — sign-in uses your {tile.name} app ({appInfo?.clientId ? `ID …${appInfo.clientId.slice(-6)}` : ""}).
+          </p>
+          <button type="button" onClick={() => setEditApp((v) => !v)} aria-expanded={editApp} className="mt-2 min-h-8 text-sm font-semibold text-zinc-300 hover:text-white">
+            {editApp ? "Hide app details" : "Update or remove the app details"}
+          </button>
+          {editApp ? (
+            <div className="mt-2 rounded-xl border border-[#2b2b2b] bg-[#191919] p-4">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <label className="block">
+                  <span className="text-sm font-medium text-zinc-200">{tile.key === "tiktok" ? "Client key" : "Client ID"}</span>
+                  <input
+                    value={clientIdInput}
+                    onChange={(e) => setClientIdInput(e.target.value)}
+                    {...FIELDS.savePlatformApp.clientId}
+                    autoComplete="off"
+                    aria-label={`${tile.name} client ID`}
+                    className="mt-1.5 w-full rounded-lg border border-[#3a3a3a] bg-[#141414] px-3 py-2 text-sm text-zinc-100 focus:border-[#a9dd8e] focus:outline-none"
+                  />
+                </label>
+                <label className="block">
+                  <span className="text-sm font-medium text-zinc-200">Client secret <span className="text-[#a9dd8e]">(saved — leave blank to keep it)</span></span>
+                  <input
+                    type="password"
+                    value={secretInput}
+                    onChange={(e) => setSecretInput(e.target.value)}
+                    {...FIELDS.savePlatformApp.clientSecret}
+                    autoComplete="off"
+                    placeholder="Saved on the server"
+                    aria-label={`${tile.name} client secret`}
+                    className="mt-1.5 w-full rounded-lg border border-[#3a3a3a] bg-[#141414] px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-[#a9dd8e] focus:outline-none"
+                  />
+                </label>
+              </div>
+              {saveError ? <p role="alert" className="mt-2 text-sm font-medium text-red-400">{saveError}</p> : null}
+              {saveMsg ? <p className="mt-2 text-sm font-medium text-[#a9dd8e]">{saveMsg}</p> : null}
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button type="button" disabled={saving} onClick={() => void saveApp()} className="min-h-10 rounded-lg bg-[#a9dd8e] px-4 text-sm font-bold text-[#14240c] disabled:opacity-50">
+                  {saving ? "Saving…" : "Save app details"}
+                </button>
+                <button type="button" disabled={saving} onClick={() => void removeApp()} className="min-h-10 rounded-lg px-3 text-sm font-semibold text-red-300 hover:bg-white/5 disabled:opacity-50">
+                  Remove app
+                </button>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ConnectChannelModal({
+  channelCount,
+  connectedCount,
+  onClose,
+  initialKey,
+  channels,
+  targetChannel,
+}: {
+  channelCount: number;
+  connectedCount: number;
+  onClose: () => void;
+  initialKey?: string | null;
+  channels?: Channel[];
+  targetChannel?: Channel | null;
+}) {
+  const [connectTile, setConnectTile] = useState<(typeof CONNECT_TILES)[number] | null>(() => {
+    if (targetChannel) return CONNECT_TILES.find((t) => t.key === targetChannel.platform) ?? null;
+    return CONNECT_TILES.find((t) => t.key === initialKey) ?? null;
   });
   const pick = (tile: (typeof CONNECT_TILES)[number]) => {
     setConnectTile(tile);
-    setConnectName("");
-    setConnectError("");
   };
+  const effectiveTarget =
+    targetChannel && connectTile && targetChannel.platform === connectTile.key ? targetChannel : null;
+  void channels;
   return (
     <div className="fixed inset-0 z-[65] flex items-center justify-center bg-black/70 p-4" role="dialog" aria-modal="true" aria-label="Connect a New Channel">
       <button type="button" aria-label="Close connect dialog" onClick={onClose} className="absolute inset-0 h-full w-full cursor-default" />
@@ -2454,29 +3099,10 @@ function ConnectChannelModal({ channelCount, connectedCount, onClose, initialKey
                 <p className="text-sm text-zinc-400">{connectTile.kind}</p>
               </div>
             </div>
-            {CONNECT_SUPPORTED[connectTile.key] ? (
-              <form
-                className="mt-5"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const platform = CONNECT_SUPPORTED[connectTile.key];
-                  if (!platform) return;
-                  if (!connectName.trim()) { setConnectError("Give the account a name first."); return; }
-                  addMut.mutate({ platform, handle: connectName.trim(), displayName: connectName.trim(), groupId: null, connected: false });
-                }}
-              >
-                <label className="block">
-                  <span className="text-sm font-medium text-zinc-200">Account / channel name</span>
-                  <input value={connectName} onChange={(e) => setConnectName(e.target.value)} maxLength={120} placeholder="e.g. Leonida Nights" aria-label="Account name for the new channel" className="mt-1.5 w-full rounded-lg border border-[#3a3a3a] bg-[#141414] px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-[#a9dd8e] focus:outline-none" />
-                </label>
-                <p className="mt-2 text-sm text-zinc-400">The channel is added as Not connected — connect it from the Channels page once the account is signed in on the platform.</p>
-                {connectError ? <p role="alert" className="mt-2 text-sm font-medium text-red-400">{connectError}</p> : null}
-                <button type="submit" disabled={addMut.isPending} className="mt-4 min-h-10 rounded-lg bg-[#a9dd8e] px-4 text-sm font-bold text-[#14240c] disabled:opacity-50">Add {connectTile.name} channel</button>
-              </form>
+            {CONNECT_OAUTH_ENABLED[connectTile.key] ? (
+              <PlatformOAuthPanel tile={connectTile} channel={effectiveTarget} onDone={onClose} />
             ) : (
-              <p className="mt-5 text-sm leading-relaxed text-zinc-400">
-                {connectTile.name} isn&apos;t supported in PostBoard yet — your channels here are YouTube, Instagram, TikTok, Facebook, Threads, X and LinkedIn. Use &quot;Request a channel&quot; on the previous screen and it will be noted.
-              </p>
+              <LegacyChannelNameForm tile={connectTile} onDone={onClose} />
             )}
           </div>
         ) : (
@@ -2497,13 +3123,16 @@ function ConnectChannelModal({ channelCount, connectedCount, onClose, initialKey
                 </button>
               ))}
             </div>
-            <p className="mt-5 text-sm text-zinc-400">Can&apos;t find it? <button type="button" className="font-semibold text-[#a9dd8e] hover:underline">Request a channel</button></p>
+            <p className="mt-5 text-sm leading-relaxed text-zinc-400">
+              Picking a platform opens its real sign-in. The first time, PostBoard walks you through creating that platform&apos;s developer app (a few minutes, once) — after that, connecting is just signing in and approving.
+            </p>
           </>
         )}
       </div>
     </div>
   );
 }
+
 
 /* ---------- Create: Ideas board / Templates / Feeds (Buffer audit item 1) ---------- */
 
@@ -3539,7 +4168,10 @@ export function App() {
   const [connectError, setConnectError] = useState("");
   const [connectModalOpen, setConnectModalOpen] = useState(false);
   const [connectInitialKey, setConnectInitialKey] = useState<string | null>(null);
-  const openConnect = (key?: string | null) => { setConnectInitialKey(key ?? null); setConnectModalOpen(true); };
+  const [connectTargetId, setConnectTargetId] = useState<number | null>(null);
+  const openConnect = (key?: string | null, channelId?: number | null) => { setConnectInitialKey(key ?? null); setConnectTargetId(channelId ?? null); setConnectModalOpen(true); };
+  const [oauthNotice, setOauthNotice] = useState<{ kind: "pending" | "ok" | "error"; text: string } | null>(null);
+  const oauthHandled = useRef(false);
   const [streakOpen, setStreakOpen] = useState(false);
   const [noDatePanelOpen, setNoDatePanelOpen] = useState(false);
   const [showPostingTimes, setShowPostingTimes] = useState(true);
@@ -3600,6 +4232,46 @@ export function App() {
 
   const invalidate = () =>
     queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+
+  useEffect(() => {
+    if (oauthHandled.current) return;
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get("code");
+    const state = params.get("state");
+    const oauthError = params.get("error");
+    const connectedPlatform = params.get("connected");
+    const connectError = params.get("connect_error");
+    if (!code && !oauthError && !connectedPlatform && !connectError) return;
+    oauthHandled.current = true;
+    try {
+      window.history.replaceState({}, "", window.location.pathname);
+    } catch { /* address bar cleanup is best-effort */ }
+    if (connectError) {
+      setOauthNotice({ kind: "error", text: connectError });
+      return;
+    }
+    if (connectedPlatform) {
+      setOauthNotice({ kind: "ok", text: `Your ${connectedPlatform} account is connected and verified.` });
+      invalidate();
+      return;
+    }
+    if (oauthError) {
+      setOauthNotice({ kind: "error", text: `The platform sign-in didn't finish (${oauthError}). Nothing was connected — open Connect and try again.` });
+      return;
+    }
+    if (code && state) {
+      setOauthNotice({ kind: "pending", text: "Finishing your sign-in — checking it with the platform…" });
+      api.completeChannelOAuth({ code, state })
+        .then((r) => {
+          setOauthNotice({ kind: "ok", text: `${r.channel.displayName || r.channel.handle} is now connected — verified with the platform just now.` });
+          invalidate();
+        })
+        .catch((e) => {
+          setOauthNotice({ kind: "error", text: e instanceof Error ? e.message : "That sign-in couldn't be completed. Open Connect and try again." });
+        });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const uploadMut = useMutation({
     mutationFn: (args: { dataBase64: string; mimeType: string; filename: string }) =>
@@ -3759,12 +4431,6 @@ export function App() {
   const goalMut = useMutation({
     mutationFn: api.updateChannelSchedule,
     onSuccess: invalidate,
-  });
-
-  const reconnectMut = useMutation({
-    mutationFn: api.requestChannelConnection,
-    onSuccess: () => { invalidate(); setFormError(""); setMediaNote("Checking that channel now — it unlocks here once PostBoard confirms the account is reachable."); },
-    onError: (e) => setFormError(e instanceof Error ? e.message : "Could not start the connection check."),
   });
 
   const createMut = useMutation({
@@ -5731,7 +6397,7 @@ export function App() {
               channels={channels}
               groups={groups}
               invalidate={invalidate}
-              onConnectChannel={() => openConnect()}
+              onConnectChannel={(ch) => openConnect(ch ? ch.platform : null, ch?.id ?? null)}
               onViewCalendar={openChannelCalendar}
             />
           ) : view === "profile" ? (
@@ -5779,7 +6445,7 @@ export function App() {
           ) : view === "api" ? (
             <ApiView />
           ) : view === "apps" ? (
-            <AppsView channels={channels} onGo={goOrgView} onViewCalendar={openChannelCalendar} />
+            <AppsView channels={channels} onGo={goOrgView} onViewCalendar={openChannelCalendar} onConnectChannel={(ch) => openConnect(ch.platform, ch.id)} />
           ) : view === "beta" ? (
             <BetaView betaOn={betaOn} onToggle={setBetaOn} />
           ) : view === "refer" ? (
@@ -6290,12 +6956,29 @@ export function App() {
             </div>
           ) : null}
 
+          {/* Platform sign-in return notice */}
+          {oauthNotice ? (
+            <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/70 p-4" role="dialog" aria-modal="true" aria-label="Sign-in result">
+              <div className="w-full max-w-sm rounded-2xl bg-[#1e1e1e] p-5 shadow-2xl ring-1 ring-white/10">
+                <p className="font-display text-lg font-bold text-zinc-100">
+                  {oauthNotice.kind === "ok" ? "Connected ✓" : oauthNotice.kind === "pending" ? "One moment…" : "Sign-in didn't finish"}
+                </p>
+                <p className="mt-1.5 text-sm leading-relaxed text-zinc-300">{oauthNotice.text}</p>
+                {oauthNotice.kind !== "pending" ? (
+                  <button type="button" onClick={() => setOauthNotice(null)} className="mt-4 min-h-10 w-full rounded-lg bg-[#a9dd8e] px-4 text-sm font-bold text-[#14240c]">Continue to PostBoard</button>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+
           {/* Connect a New Channel modal */}
           {connectModalOpen ? (
             <ConnectChannelModal
               channelCount={channels.length}
               connectedCount={channels.filter((c) => c.connected).length}
               initialKey={connectInitialKey}
+              channels={channels}
+              targetChannel={connectTargetId != null ? channels.find((c) => c.id === connectTargetId) ?? null : null}
               onClose={() => setConnectModalOpen(false)}
             />
           ) : null}
@@ -6682,7 +7365,8 @@ export function App() {
                                         aria-label={ch.connected ? `Post to ${meta.label} ${ch.displayName || ch.handle}` : `${meta.label} ${ch.displayName || ch.handle} is not connected — activate to reconnect`}
                                         onClick={() => {
                                           if (!ch.connected) {
-                                            reconnectMut.mutate({ id: ch.id });
+                                            setPickerOpen(false);
+                                            openConnect(ch.platform, ch.id);
                                             return;
                                           }
                                           setSelected((prev) =>
@@ -6733,7 +7417,7 @@ export function App() {
                                           </span>
                                         ) : (
                                           <span className="shrink-0 rounded-md border border-[#a9dd8e] px-2 py-1 text-xs font-bold text-[#a9dd8e]">
-                                            {reconnectMut.isPending ? "Checking…" : "Reconnect"}
+                                            Connect
                                           </span>
                                         )}
                                       </button>
@@ -8325,7 +9009,7 @@ function slotLabel(t: string): string {
   const [h = 0, m = 0] = t.split(":").map(Number);
   const ampm = h >= 12 ? "PM" : "AM";
   const h12 = h % 12 === 0 ? 12 : h % 12;
-  return `${String(h12).padStart(2, "0")} : ${String(m).padStart(2, "0")}  ${ampm}`;
+  return `${String(h12).padStart(2, "0")}:${String(m).padStart(2, "0")} ${ampm}`;
 }
 
 function to24h(hour12: string, minute: string, ampm: string): string {
@@ -8350,12 +9034,14 @@ function ChannelRowMenu({
   onToggleConnected,
   onRemove,
   onViewCalendar,
+  onRefresh,
 }: {
   channel: Channel;
   onRename: () => void;
   onToggleConnected: () => void;
   onRemove: () => void;
   onViewCalendar?: () => void;
+  onRefresh?: () => void;
 }) {
   const { open, setOpen, toggle, ref } = useDropdown<HTMLSpanElement>();
   const [flipUp, setFlipUp] = useState(false);
@@ -8400,7 +9086,7 @@ function ChannelRowMenu({
           <button type="button" role="menuitem" className={item} onClick={() => { setOpen(false); onRename(); }}>
             Rename
           </button>
-          <button type="button" role="menuitem" className={item} onClick={() => { setOpen(false); if (!channel.connected) onToggleConnected(); }}>
+          <button type="button" role="menuitem" className={item} onClick={() => { setOpen(false); onRefresh?.(); }}>
             Refresh Connection
           </button>
           {channel.connected ? (
@@ -8433,12 +9119,14 @@ function ChannelSettings({
   invalidate,
   onBack,
   initialTab,
+  onConnectChannel,
 }: {
   channel: Channel;
   groups: Group[];
   invalidate: () => void;
   onBack: () => void;
   initialTab: "schedule" | "general";
+  onConnectChannel?: (ch: Channel) => void;
 }) {
   const queryClient = useQueryClient();
   const [tab, setTab] = useState<"schedule" | "general">(initialTab);
@@ -8483,14 +9171,11 @@ function ChannelSettings({
     mutationFn: api.updateChannel,
     onSuccess: refresh,
   });
-  const connectMut = useMutation({
-    mutationFn: api.setChannelConnected,
+  const disconnectMut = useMutation({
+    mutationFn: api.disconnectChannel,
     onSuccess: refresh,
   });
-  const verifyMut = useMutation({
-    mutationFn: api.requestChannelConnection,
-    onSuccess: refresh,
-  });
+  const { refresh: refreshConnection, refreshing, toast: refreshToast } = useConnectionRefresh(onConnectChannel);
   const moveMut = useMutation({
     mutationFn: api.setChannelGroup,
     onSuccess: refresh,
@@ -8579,6 +9264,7 @@ function ChannelSettings({
 
   return (
     <section aria-label={`Channel Settings for ${channel.displayName || channel.handle}`}>
+      {refreshToast}
       <div className="flex items-center gap-3">
         <button
           type="button"
@@ -8703,32 +9389,42 @@ function ChannelSettings({
             <span className="text-sm">
               <span className="block font-semibold text-zinc-100">Connection</span>
               <span className="block text-zinc-500">
-                {channel.connected ? "Connected — PostBoard can publish to this channel." : "Not connected — posts to this channel will fail until it's connected."}
+                {channel.connected
+                  ? channel.oauthConnected
+                    ? `Connected — verified with ${meta.label}${channel.lastVerifiedAt ? ` on ${new Date(channel.lastVerifiedAt).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}` : ""}. PostBoard can publish to this channel.`
+                    : "Shows as Connected, but that label predates real platform sign-in — PostBoard holds no verified sign-in for it. Connect it for real to verify it."
+                  : "Not connected — posts to this channel will fail until it's connected."}
               </span>
               {channel.connectionNote ? (
                 <span className="mt-0.5 block max-w-md text-zinc-400">{channel.connectionNote}</span>
               ) : null}
             </span>
-            <button
-              type="button"
-              disabled={verifyMut.isPending}
-              onClick={() => {
-                if (channel.connected) connectMut.mutate({ id: channel.id, connected: false });
-                else verifyMut.mutate({ id: channel.id });
-              }}
-              className={`ml-auto min-h-10 rounded-lg px-4 py-2 text-sm font-bold disabled:opacity-50 ${
-                channel.connected ? "border border-[#3a3a3a] text-zinc-100" : "bg-[#a9dd8e] text-[#14240c]"
-              }`}
-            >
-              {channel.connected ? "Disconnect" : verifyMut.isPending ? "Checking…" : "Connect"}
-            </button>
+            <span className="ml-auto flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={refreshing}
+                onClick={() => refreshConnection(channel)}
+                className="min-h-10 rounded-lg border border-[#3a3a3a] px-4 py-2 text-sm font-semibold text-zinc-100 disabled:opacity-50"
+              >
+                {refreshing ? "Checking…" : "Refresh Connection"}
+              </button>
+              {channel.connected ? (
+                <button type="button" onClick={() => disconnectMut.mutate({ id: channel.id })} className="min-h-10 rounded-lg border border-[#3a3a3a] px-4 py-2 text-sm font-bold text-zinc-100">
+                  Disconnect
+                </button>
+              ) : (
+                <button type="button" onClick={() => onConnectChannel?.(channel)} className="min-h-10 rounded-lg bg-[#a9dd8e] px-4 py-2 text-sm font-bold text-[#14240c]">
+                  Connect
+                </button>
+              )}
+            </span>
           </div>
           {!channel.connected ? (
             <div className="rounded-xl bg-[#3a2320] p-4">
               <p className="text-sm font-semibold text-[#f3d9d2]">This channel is not connected</p>
-              <p className="mt-1 text-sm text-[#e8c4bb]">Posts to {channel.displayName || channel.handle} will fail until the connection is checked and confirmed.</p>
-              <button type="button" disabled={verifyMut.isPending} onClick={() => verifyMut.mutate({ id: channel.id })} className="mt-3 min-h-9 rounded-lg bg-white/15 px-3.5 text-sm font-semibold text-white hover:bg-white/25 disabled:opacity-50">
-                {verifyMut.isPending ? "Checking…" : "Check connection"}
+              <p className="mt-1 text-sm text-[#e8c4bb]">Posts to {channel.displayName || channel.handle} will fail until you sign in on {meta.label} and PostBoard verifies it.</p>
+              <button type="button" onClick={() => onConnectChannel?.(channel)} className="mt-3 min-h-9 rounded-lg bg-white/15 px-3.5 text-sm font-semibold text-white hover:bg-white/25">
+                Connect with {meta.label}
               </button>
             </div>
           ) : null}
@@ -8947,96 +9643,99 @@ function ChannelSettings({
               </span>
             </div>
 
-            <div className="mt-5 overflow-x-auto rounded-xl border border-[#2b2b2b] bg-[#1e1e1e]">
-              <div className="grid min-w-[780px] grid-cols-7">
-                {dayNames.map((name, day) => {
-                  const cfg = schedule.days.find((d) => d.day === day) ?? { day, enabled: true, times: [] as string[] };
-                  return (
-                    <div key={name} className="border-l border-[#2b2b2b] first:border-l-0">
-                      <div className="flex flex-col items-center gap-2.5 px-2 py-5">
-                        <span className="text-sm font-medium text-zinc-100">{name}</span>
-                        <span className="flex items-center gap-2">
-                          <span className="text-sm text-zinc-400">{cfg.enabled ? "On" : "Off"}</span>
-                          <button
-                            type="button"
-                            role="switch"
-                            aria-checked={cfg.enabled}
-                            aria-label={`Posting on ${name}`}
-                            onClick={() => persist(withDay(day, { enabled: !cfg.enabled }))}
-                            className={`relative h-6 w-11 shrink-0 rounded-full transition ${cfg.enabled ? "bg-[#a9dd8e]" : "bg-[#3a3a3a]"}`}
-                          >
-                            <span aria-hidden className={`absolute top-0.5 h-5 w-5 rounded-full bg-[#14240c] transition-all ${cfg.enabled ? "left-[22px]" : "left-0.5 bg-zinc-400"}`} />
-                          </button>
-                        </span>
-                      </div>
-                      <div className="min-h-[104px] space-y-2.5 border-t border-[#2b2b2b] px-2 py-4">
-                        {cfg.times.length === 0 ? (
-                          <p className="text-center text-xs text-zinc-600">No times</p>
-                        ) : (
-                          cfg.times.map((t, idx) =>
-                            editSlot === `${day}-${idx}` ? (
-                              <span key={`${t}-${idx}`} className="block rounded-lg border border-[#3a3a3a] bg-[#262626] p-2">
-                                <span className="flex items-center justify-center gap-1">
-                                  <input
-                                    type="number" min={1} max={12} value={editHour}
-                                    onChange={(e) => setEditHour(e.target.value)}
-                                    aria-label="Hour" className="min-h-8 w-12 rounded-md border border-[#3a3a3a] bg-[#1e1e1e] px-1 text-center text-sm text-zinc-100"
-                                  />
-                                  <span aria-hidden className="text-zinc-500">:</span>
-                                  <input
-                                    type="number" min={0} max={59} value={editMinute}
-                                    onChange={(e) => setEditMinute(e.target.value)}
-                                    aria-label="Minute" className="min-h-8 w-12 rounded-md border border-[#3a3a3a] bg-[#1e1e1e] px-1 text-center text-sm text-zinc-100"
-                                  />
-                                  <button
-                                    type="button"
-                                    onClick={() => setEditAmpm((v) => (v === "AM" ? "PM" : "AM"))}
-                                    aria-label="AM or PM"
-                                    className="min-h-8 rounded-md border border-[#3a3a3a] px-2 text-sm font-semibold text-zinc-100"
-                                  >
-                                    {editAmpm}
-                                  </button>
-                                </span>
-                                <span className="mt-1.5 flex justify-center gap-1">
-                                  <button type="button" onClick={() => saveEdit(day, idx)} className="min-h-7 rounded-md bg-[#a9dd8e] px-2 py-0.5 text-xs font-bold text-[#14240c]">
-                                    Save
-                                  </button>
-                                  <button type="button" onClick={() => setEditSlot(null)} className="min-h-7 rounded-md px-2 py-0.5 text-xs font-medium text-zinc-400">
-                                    Cancel
-                                  </button>
-                                </span>
-                              </span>
-                            ) : (
-                              <span key={`${t}-${idx}`} className="flex items-center justify-center gap-1">
-                                <button
-                                  type="button"
-                                  onClick={() => startEdit(day, idx, t)}
-                                  aria-label={`Edit posting time ${slotLabel(t)} on ${name}`}
-                                  className="min-h-8 rounded-md px-1.5 py-1 text-sm tracking-wide text-zinc-300 hover:bg-white/5 hover:text-white"
-                                >
-                                  {slotLabel(t)}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => persist(withDay(day, { times: cfg.times.filter((_, i) => i !== idx) }))}
-                                  aria-label={`Remove posting time ${slotLabel(t)} on ${name}`}
-                                  className="flex h-6 w-6 items-center justify-center rounded-md text-xs text-zinc-500 hover:bg-white/5 hover:text-red-400"
-                                >
-                                  ✕
-                                </button>
-                              </span>
-                            ),
-                          )
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+            <div className="mt-5 divide-y divide-[#2b2b2b] rounded-xl border border-[#2b2b2b] bg-[#1e1e1e]">
+              {dayNames.map((name, day) => {
+                const cfg = schedule.days.find((d) => d.day === day) ?? { day, enabled: true, times: [] as string[] };
+                return (
+                  <div key={name} className="flex flex-wrap items-center gap-x-4 gap-y-2.5 px-4 py-3.5">
+                    <span className="flex min-w-[168px] items-center gap-3">
+                      <span className={`w-[92px] shrink-0 text-[15px] font-medium ${cfg.enabled ? "text-zinc-100" : "text-zinc-500"}`}>{name}</span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={cfg.enabled}
+                        aria-label={`Posting on ${name}`}
+                        onClick={() => persist(withDay(day, { enabled: !cfg.enabled }))}
+                        className={`relative h-7 w-12 shrink-0 rounded-full transition ${cfg.enabled ? "bg-[#a9dd8e]" : "bg-[#3a3a3a]"}`}
+                      >
+                        <span aria-hidden className={`absolute top-0.5 h-6 w-6 rounded-full bg-white shadow transition-all ${cfg.enabled ? "left-[22px]" : "left-0.5"}`} />
+                      </button>
+                      <span className="text-sm text-zinc-400">{cfg.enabled ? "On" : "Off"}</span>
+                    </span>
+                    <span className={`flex flex-wrap items-center gap-2 ${cfg.enabled ? "" : "opacity-45"}`}>
+                      {cfg.times.length === 0 ? (
+                        <span className="text-sm text-zinc-600">No times set</span>
+                      ) : (
+                        cfg.times.map((t, idx) =>
+                          editSlot === `${day}-${idx}` ? (
+                            <span key={`${t}-${idx}`} className="inline-flex items-center gap-1.5 rounded-xl border border-[#3a3a3a] bg-[#262626] px-2 py-1.5">
+                              <input
+                                type="number" min={1} max={12} value={editHour}
+                                onChange={(e) => setEditHour(e.target.value)}
+                                aria-label="Hour" className="min-h-8 w-11 rounded-md border border-[#3a3a3a] bg-[#1e1e1e] px-1 text-center text-sm text-zinc-100"
+                              />
+                              <span aria-hidden className="text-zinc-500">:</span>
+                              <input
+                                type="number" min={0} max={59} value={editMinute}
+                                onChange={(e) => setEditMinute(e.target.value)}
+                                aria-label="Minute" className="min-h-8 w-11 rounded-md border border-[#3a3a3a] bg-[#1e1e1e] px-1 text-center text-sm text-zinc-100"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setEditAmpm((v) => (v === "AM" ? "PM" : "AM"))}
+                                aria-label="AM or PM"
+                                className="min-h-8 rounded-md border border-[#3a3a3a] px-2 text-sm font-semibold text-zinc-100"
+                              >
+                                {editAmpm}
+                              </button>
+                              <button type="button" onClick={() => saveEdit(day, idx)} className="min-h-8 rounded-md bg-[#a9dd8e] px-2.5 text-xs font-bold text-[#14240c]">
+                                Save
+                              </button>
+                              <button type="button" onClick={() => setEditSlot(null)} className="min-h-8 rounded-md px-2 text-xs font-medium text-zinc-400">
+                                Cancel
+                              </button>
+                            </span>
+                          ) : (
+                            <span key={`${t}-${idx}`} className="inline-flex items-center gap-0.5 rounded-full border border-[#3a3a3a] bg-[#262626] py-1 pl-3 pr-1">
+                              <button
+                                type="button"
+                                onClick={() => startEdit(day, idx, t)}
+                                aria-label={`Edit posting time ${slotLabel(t)} on ${name}`}
+                                className="min-h-7 rounded-full px-0.5 text-sm font-medium tabular-nums text-zinc-100 hover:text-white"
+                              >
+                                {slotLabel(t)}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => persist(withDay(day, { times: cfg.times.filter((_, i) => i !== idx) }))}
+                                aria-label={`Remove posting time ${slotLabel(t)} on ${name}`}
+                                className="flex h-6 w-6 items-center justify-center rounded-full text-xs text-zinc-500 hover:bg-white/10 hover:text-red-400"
+                              >
+                                ✕
+                              </button>
+                            </span>
+                          ),
+                        )
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAddDay(String(day));
+                          document.getElementById("posting-slot-add-row")?.scrollIntoView({ behavior: "smooth", block: "center" });
+                        }}
+                        aria-label={`Add a posting time on ${name}`}
+                        className="min-h-8 rounded-full border border-dashed border-[#3f3f3f] px-3 text-xs font-semibold text-zinc-300 hover:border-[#a9dd8e] hover:text-[#a9dd8e]"
+                      >
+                        + Add time
+                      </button>
+                    </span>
+                  </div>
+                );
+              })}
             </div>
 
             {/* Add a new posting time */}
-            <div className="mt-5 flex flex-wrap items-center gap-2.5">
+            <div id="posting-slot-add-row" className="mt-5 flex flex-wrap items-center gap-2.5">
               <span className="text-sm text-zinc-200">Add a new posting time for</span>
               <MenuSelect
                 value={addDay}
@@ -9148,7 +9847,7 @@ function ChannelsView({
   channels: Channel[];
   groups: Group[];
   invalidate: () => void;
-  onConnectChannel?: () => void;
+  onConnectChannel?: (ch?: Channel) => void;
   onViewCalendar?: (ch: Channel) => void;
 }) {
   const queryClient = useQueryClient();
@@ -9183,14 +9882,12 @@ function ChannelsView({
     },
     onError: (e) => setAddError(e instanceof Error ? e.message : "Could not add the channel."),
   });
-  const connectMut = useMutation({
-    mutationFn: api.setChannelConnected,
+  const disconnectMut = useMutation({
+    mutationFn: api.disconnectChannel,
     onSuccess: refresh,
   });
-  const verifyMut = useMutation({
-    mutationFn: api.requestChannelConnection,
-    onSuccess: refresh,
-  });
+  const openForChannel = onConnectChannel ? (ch: Channel) => onConnectChannel(ch) : undefined;
+  const { refresh: refreshConnection, refreshing, toast: refreshToast } = useConnectionRefresh(openForChannel);
   const removeMut = useMutation({
     mutationFn: api.removeChannel,
     onSuccess: () => {
@@ -9233,6 +9930,7 @@ function ChannelsView({
         invalidate={invalidate}
         initialTab={settingsTab}
         onBack={() => setSettingsId(null)}
+        onConnectChannel={openForChannel}
       />
     );
   }
@@ -9260,6 +9958,7 @@ function ChannelsView({
 
   return (
     <section aria-label="Channels" className="pb-20">
+      {refreshToast}
       <div className="flex flex-wrap items-center gap-3">
         <h1 className="font-display text-[28px] font-bold tracking-tight">Channels</h1>
         <button
@@ -9352,15 +10051,15 @@ function ChannelsView({
           </p>
           <button
             type="button"
-            disabled={verifyMut.isPending}
+            disabled={refreshing}
             onClick={() => {
               for (const c of affectedInstagram) {
-                verifyMut.mutate({ id: c.id });
+                refreshConnection(c);
               }
             }}
             className="mt-3.5 min-h-10 rounded-lg bg-[#4a90c2] px-4 py-2 text-sm font-semibold text-white hover:bg-[#5a9fd2] disabled:opacity-50"
           >
-            {verifyMut.isPending ? "Checking…" : "Refresh Connection"}
+            {refreshing ? "Checking…" : "Refresh Connection"}
           </button>
         </div>
       ) : null}
@@ -9492,12 +10191,17 @@ function ChannelsView({
                           </span>
                           <button
                             type="button"
-                            disabled={verifyMut.isPending}
-                            onClick={() => verifyMut.mutate({ id: ch.id })}
-                            className="min-h-9 rounded-lg border border-[#3a3a3a] px-3.5 py-1.5 text-sm font-medium text-zinc-100 hover:bg-white/5 disabled:opacity-50"
+                            onClick={() => onConnectChannel?.(ch)}
+                            className="min-h-9 rounded-lg border border-[#3a3a3a] px-3.5 py-1.5 text-sm font-medium text-zinc-100 hover:bg-white/5"
                           >
-                            {verifyMut.isPending ? "Checking…" : "Connect"}
+                            Connect
                           </button>
+                        </span>
+                      ) : null}
+                      {ch.connected ? (
+                        <span className="flex items-center gap-1.5 text-sm font-medium text-[#a9dd8e]">
+                          <span aria-hidden className="h-2 w-2 rounded-full bg-[#a9dd8e]" />
+                          Connected{ch.oauthConnected ? "" : " · not verified"}
                         </span>
                       ) : null}
                       <span className="ml-auto flex items-center gap-1.5">
@@ -9528,9 +10232,10 @@ function ChannelsView({
                             channel={ch}
                             onViewCalendar={() => onViewCalendar?.(ch)}
                             onRename={() => openSettings(ch, "general")}
+                            onRefresh={() => refreshConnection(ch)}
                             onToggleConnected={() => {
-                              if (ch.connected) connectMut.mutate({ id: ch.id, connected: false });
-                              else verifyMut.mutate({ id: ch.id });
+                              if (ch.connected) disconnectMut.mutate({ id: ch.id });
+                              else onConnectChannel?.(ch);
                             }}
                             onRemove={() => setConfirmRemoveId(ch.id)}
                           />

@@ -47,6 +47,8 @@ export const COLLECTIONS = {
   posts: "posts",
   postTargets: "post_targets",
   libraryItems: "library_items",
+  channelConnections: "channel_connections",
+  oauthStates: "oauth_states",
 } as const;
 
 export interface SettingsDoc {
@@ -127,6 +129,42 @@ export interface PostTargetDoc {
   note: string | null;
   error: string | null;
   publishedAt: Timestamp | null;
+}
+
+/**
+ * A real platform sign-in (OAuth) for one channel. Tokens live only in
+ * this collection, on the server — never returned to the client. A
+ * channel counts as genuinely Connected only while a document exists
+ * here and its token verifies against the platform.
+ */
+export interface ChannelConnectionDoc {
+  channelId: number;
+  userId: number | null;
+  platform: Platform;
+  accountId: string;
+  accountName: string;
+  accountAvatarUrl: string | null;
+  accessToken: string;
+  refreshToken: string | null;
+  tokenType: string;
+  scope: string;
+  expiresAt: Timestamp | null;
+  verifiedAt: Timestamp | null;
+  createdAt: Timestamp;
+  updatedAt: Timestamp;
+}
+
+/** Short-lived OAuth handshake record (10 minutes), keyed by `state`. */
+export interface OAuthStateDoc {
+  state: string;
+  userId: number;
+  platform: Platform;
+  channelId: number | null;
+  groupId: number | null;
+  redirectUri: string;
+  codeVerifier: string | null;
+  createdAt: Timestamp;
+  expiresAt: Timestamp;
 }
 
 export interface LibraryItemDoc {

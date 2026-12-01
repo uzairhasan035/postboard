@@ -66,8 +66,29 @@ export interface Channel {
   avatarBlobUrl: string | null;
   connected: boolean;
   connectionNote: string | null;
+  /** True only when this channel was connected through the platform's
+   * real OAuth sign-in and PostBoard holds its token. */
+  oauthConnected: boolean;
+  /** When the stored sign-in last verified against the platform. */
+  lastVerifiedAt: string | null;
+  /** The platform-side account id from the real sign-in, when known. */
+  platformAccountId: string | null;
   schedule: ChannelSchedule;
   createdAt: string;
+}
+
+export interface PlatformApp {
+  platform: Platform;
+  label: string;
+  clientId: string | null;
+  hasSecret: boolean;
+  configured: boolean;
+}
+
+export interface RefreshResult {
+  status: "verified" | "expired" | "no_connection" | "error";
+  message: string;
+  checkedAt: string;
 }
 
 export interface PostTarget {
@@ -158,6 +179,13 @@ export interface Actions {
   setChannelGroup: Call<Ok>;
   setChannelAvatar: Call<Ok>;
   setChannelConnected: Call<Ok>;
+  disconnectChannel: Call<Ok>;
+  getPlatformApps: Call<{ apps: PlatformApp[] }>;
+  savePlatformApp: Call<Ok>;
+  removePlatformApp: Call<Ok>;
+  startChannelOAuth: Call<{ authorizeUrl: string; platform: Platform }>;
+  completeChannelOAuth: Call<{ channel: Channel; platform: Platform }>;
+  refreshChannelConnection: Call<RefreshResult>;
   requestChannelConnection: Call<Ok>;
   recordChannelConnection: Call<Ok>;
   updateChannelSchedule: Call<Ok>;

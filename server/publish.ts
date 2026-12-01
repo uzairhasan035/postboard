@@ -1,17 +1,23 @@
 // Publishing in the standalone deployment.
 //
-// In the Muse original, publishing is carried out by the user's own Muse
-// agent, which holds the connected social accounts and reports a real
-// per-channel result back. A standalone Vercel deployment has no such
-// agent and holds no platform credentials, so there is no honest way for
-// it to claim a post went live. Following the original's own rule — only
-// mark a target "published" if the post is genuinely live, otherwise mark
-// it "failed" with a short honest reason — a dispatch here settles every
-// active target as failed with the reason below. The queue, scheduling,
-// Next Available slots and the 15-minute auto-publisher all behave exactly
-// as in the original; only the final hand-off to the platforms differs,
-// and the README says so plainly.
+// YouTube is published directly: when a YouTube channel is connected
+// through the real OAuth sign-in (see oauth.ts), this copy uploads the
+// video to that channel with the stored token and reports the real
+// watch URL. For the other platforms this copy holds verified sign-ins
+// (Instagram / Facebook / Threads connect for real), but their
+// publishing APIs are not wired into this copy, so a dispatch settles
+// those targets as failed with the honest reason below — never a fake
+// "published". In the Muse version of PostBoard, the user's Muse
+// agent posts to those platforms through their connected accounts.
+// A channel with no verified sign-in fails with that reason instead.
+// The queue, scheduling, Next Available slots and the 15-minute
+// auto-publisher all behave exactly as in the original.
 import { Timestamp, toDate, type Db } from "./db.js";
+import {
+  fetchPlatformProfile,
+  freshAccessToken,
+  getConnection,
+} from "./oauth.js";
 import {
   COLLECTIONS,
   type PostDoc,
@@ -19,7 +25,7 @@ import {
 } from "./schema.js";
 
 export const NO_PUBLISHER_REASON =
-  "Not posted: this standalone copy has no connected publishing agent. In the Muse version of PostBoard, your Muse agent posts through your connected accounts; this Vercel copy holds no platform logins, so it cannot post for real.";
+  "Not posted: this standalone copy publishes directly only to YouTube. In the Muse version of PostBoard, your Muse agent posts through your connected accounts.";
 
 async function targetsOfPost(db: Db, postId: number): Promise<PostTargetDoc[]> {
   const snap = await db
@@ -60,10 +66,126 @@ export async function settlePost(db: Db, postId: number): Promise<void> {
   }
 }
 
+type PublishOutcome =
+  | { ok: true; url: string }
+  | { ok: false; reason: string };
+
+function captionFor(post: PostDoc, platform: string): string {
+  try {
+    const parsed = JSON.parse(post.platformCaptions || "{}") as Record<
+      string,
+      unknown
+    >;
+    const v = parsed[platform];
+    if (typeof v === "string" && v.trim()) return v.trim();
+  } catch {
+    // fall through to the main caption
+  }
+  return post.content;
+}
+
+/** Uploads the post's video to the connected YouTube channel for real. */
+async function publishToYouTube(
+  db: Db,
+  post: PostDoc,
+  target: PostTargetDoc,
+): Promise<PublishOutcome> {
+  const conn = await getConnection(db, target.channelId);
+  if (!conn) {
+    return {
+      ok: false,
+      reason:
+        "Not posted: this YouTube channel has no verified sign-in in PostBoard — connect it from the Channels page first.",
+    };
+  }
+  const mediaRef = post.mediaBlobKey || post.mediaUrl;
+  if (!mediaRef || !mediaRef.startsWith("https://")) {
+    return {
+      ok: false,
+      reason:
+        "Not posted: YouTube uploads need the video file itself, and this post's media isn't a file this server can read (the seeded library videos are served as site paths). Attach the video file to the post, then publish again.",
+    };
+  }
+  let token: string;
+  try {
+    token = (await freshAccessToken(db, conn)).token;
+    // Confirm the sign-in is still alive before uploading anything.
+    await fetchPlatformProfile("youtube", token);
+  } catch (e) {
+    return {
+      ok: false,
+      reason: `Not posted: the YouTube sign-in for this channel couldn't be verified (${e instanceof Error ? e.message : "unknown error"}). Reconnect the channel from the Channels page.`,
+    };
+  }
+  let bytes: Uint8Array;
+  let mime = post.mediaMime || "video/mp4";
+  try {
+    const mediaRes = await fetch(mediaRef, {
+      signal: AbortSignal.timeout(120_000),
+    });
+    if (!mediaRes.ok) throw new Error(`HTTP ${mediaRes.status}`);
+    const ct = mediaRes.headers.get("content-type");
+    if (ct && ct.startsWith("video/")) mime = ct;
+    bytes = new Uint8Array(await mediaRes.arrayBuffer());
+  } catch {
+    return {
+      ok: false,
+      reason: "Not posted: the video file could not be downloaded for the upload. Try publishing again.",
+    };
+  }
+  const caption = captionFor(post, "youtube");
+  const title = (post.title || caption || "PostBoard video").slice(0, 100);
+  const description = [caption, post.hashtags]
+    .filter(Boolean)
+    .join("\n\n")
+    .slice(0, 5000);
+  const init = await fetch(
+    "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
+    {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        snippet: { title, description },
+        status: { privacyStatus: "public" },
+      }),
+      signal: AbortSignal.timeout(60_000),
+    },
+  );
+  if (!init.ok) {
+    const detail = await init.text().catch(() => "");
+    return {
+      ok: false,
+      reason: `Not posted: YouTube refused the upload (${init.status}${detail ? ` — ${detail.slice(0, 200)}` : ""}).`,
+    };
+  }
+  const location = init.headers.get("location");
+  if (!location) {
+    return { ok: false, reason: "Not posted: YouTube did not start the upload. Try again." };
+  }
+  const up = await fetch(location, {
+    method: "PUT",
+    headers: { "content-type": mime },
+    body: bytes,
+    signal: AbortSignal.timeout(300_000),
+  });
+  const uj = (await up.json().catch(() => ({}))) as { id?: unknown };
+  if (!up.ok || typeof uj.id !== "string") {
+    return {
+      ok: false,
+      reason: `Not posted: the YouTube upload did not finish (${up.status}). Try publishing again.`,
+    };
+  }
+  return { ok: true, url: `https://www.youtube.com/watch?v=${uj.id}` };
+}
+
 /**
- * Dispatches one post that is already flipped to "publishing". With no
- * publishing agent available, every active target is settled honestly as
- * failed (see the note at the top of this file).
+ * Dispatches one post that is already flipped to "publishing". YouTube
+ * targets upload for real when the channel is connected; every other
+ * target settles honestly as failed with its reason (see the note at
+ * the top of this file).
  */
 export async function dispatchPublish(db: Db, postId: number): Promise<void> {
   const targets = await targetsOfPost(db, postId);
@@ -71,11 +193,39 @@ export async function dispatchPublish(db: Db, postId: number): Promise<void> {
     (t) => t.status === "publishing" || t.status === "pending",
   );
   if (active.length === 0) return;
+  const postSnap = await db
+    .collection(COLLECTIONS.posts)
+    .doc(String(postId))
+    .get();
+  const post = postSnap.exists ? (postSnap.data() as PostDoc) : null;
   for (const t of active) {
-    await db
-      .collection(COLLECTIONS.postTargets)
-      .doc(String(t.id))
-      .update({ status: "failed", error: NO_PUBLISHER_REASON, publishedAt: null });
+    const ref = db.collection(COLLECTIONS.postTargets).doc(String(t.id));
+    if (t.platform === "youtube" && post) {
+      const outcome = await publishToYouTube(db, post, t);
+      if (outcome.ok) {
+        await ref.update({
+          status: "published",
+          externalUrl: outcome.url,
+          error: null,
+          publishedAt: Timestamp.now(),
+        });
+      } else {
+        await ref.update({
+          status: "failed",
+          error: outcome.reason,
+          publishedAt: null,
+        });
+      }
+      continue;
+    }
+    const conn = await getConnection(db, t.channelId);
+    await ref.update({
+      status: "failed",
+      error: conn
+        ? `Not posted: this channel is connected and verified, but ${t.platform} publishing isn't wired into this standalone copy — it publishes directly only to YouTube. In the Muse version of PostBoard, your Muse agent posts to ${t.platform} through your connected accounts.`
+        : "Not posted: this channel has no verified platform sign-in — connect it from the Channels page first.",
+      publishedAt: null,
+    });
   }
   await settlePost(db, postId);
 }

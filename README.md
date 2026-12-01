@@ -188,23 +188,68 @@ Then open the site and **Sign in with Google** as
 that account on first sign-in, like the original. Any other Google account
 gets its own empty PostBoard.
 
+## Connecting social accounts (YouTube, Instagram, Facebook, Threads)
+
+Connecting is a real OAuth sign-in on each platform — PostBoard never
+asks for a platform password and never marks a channel Connected on a
+guess. Each platform needs **one developer app that you create** (only
+the account owner can), after which connecting is just signing in and
+approving:
+
+1. In PostBoard: **Channels → Connect a Channel → pick the platform.**
+   The panel shows that platform's exact steps, the exact **return
+   address (redirect URI)** to paste into the developer console —
+   for this deployment it is
+   `https://<your-vercel-address>/api/oauth/callback` — and the exact
+   scopes PostBoard asks for.
+2. Create the app in the platform's console (Google Cloud for YouTube —
+   enable the *YouTube Data API v3* and create a Web OAuth client;
+   Meta for Developers for Instagram / Facebook / Threads), paste the
+   return address where the steps say, and copy the app's **Client ID**
+   and **Client secret** into the same PostBoard panel. They are stored
+   in Firestore on the server only; the secret is never sent back to
+   the browser.
+3. Tap **Connect with …** — the platform's own sign-in opens, you
+   approve PostBoard, and the platform returns to
+   `/api/oauth/callback`, which exchanges the code, reads the account's
+   real name and picture, stores the access + refresh tokens
+   server-side, and only then marks the channel **Connected**.
+4. **Refresh Connection** re-checks the stored token against the
+   platform (renewing it first when it is about to expire) and shows
+   the result with a timestamp. **Disconnect** revokes the token where
+   the platform supports it (Google, Facebook) and deletes the stored
+   sign-in.
+
+Platform notes that matter: Meta apps start in Development mode (only
+app admins/developers/testers can sign in, and Page/Instagram/Threads
+*posting* needs Meta App Review for the publish permissions — the
+sign-in itself works before that); Instagram's login API needs a
+Business or Creator account; YouTube uploads use the
+`youtube.upload` scope, and until Google verifies your app its
+sign-in screen shows an "unverified app" warning you can proceed
+through for your own app.
+
 ## What is different from the Muse version — honestly
 
 Everything you see is the same app, but three things behind the scenes
 cannot be identical outside Muse, and this copy never pretends otherwise:
 
-- **Actually posting to the platforms.** In the Muse version, your own
-  Muse agent — which holds your connected Facebook/Instagram/Threads
-  accounts and your signed-in browser — does the posting and reports the
-  real result. This standalone copy holds **no platform logins**, so when
-  a post's time arrives the auto-publisher picks it up on schedule and
-  settles each channel as *failed* with the plain reason "no connected
-  publishing agent", instead of inventing a fake "published". Queueing,
-  scheduling, Next Available slots and retries all work exactly as before.
-- **Connect / Refresh Connection checks.** Same reason: the check runs
-  through the Muse agent in the Muse version. Here, Connect records
-  honestly that the standalone copy can't verify platform accounts, and
-  the channel stays Not connected.
+- **Actually posting to the platforms.** YouTube posts publish directly
+  from this copy once the channel is connected (see "Connecting social
+  accounts" below): the video is uploaded with the stored YouTube token
+  and the real watch URL is reported. For Instagram / Facebook /
+  Threads, connecting and Refresh work for real here, but their
+  publishing APIs are not wired into this copy — a post to one settles
+  as *failed* with that plain reason instead of a fake "published". In
+  the Muse version, your own Muse agent does that posting through
+  your connected accounts. Queueing, scheduling, Next Available slots
+  and retries all work exactly as before.
+- **Connect / Refresh Connection checks.** Identical to the Muse
+  version: real OAuth sign-in for YouTube, Instagram, Facebook and
+  Threads (below), Refresh re-checks the stored token against the
+  platform and shows the result, Disconnect revokes and deletes it.
+  LinkedIn, TikTok and X channels are added by name and stay
+  Not connected in both copies until their sign-in is built.
 - **AI Assistant** (caption drafts). Muse version uses Muse's built-in
   AI. Here it uses your own `OPENAI_API_KEY` if you set one; otherwise
   the button shows a "not configured" message.
@@ -233,7 +278,8 @@ same variables as `.env.example`.
 - `client/` — the exact PostBoard UI from the Muse version (React + Vite)
 - `vercel.json` — the Vercel site config (build `npm run build`, output `dist`, SPA rewrite). **No crons — on purpose** (see step 6)
 - `api/actions.ts` — the one RPC endpoint the client calls
+- `api/oauth/callback.ts` — the OAuth return address platforms redirect to after sign-in (code exchange happens server-side)
 - `api/setup.ts` — the one-time, secret-guarded seed endpoint
 - `api/cron/publish-due.ts` — the publisher endpoint cron-job.org pings every 15 minutes (secret via header or `?secret=`)
-- `server/` — the ported actions, Firestore database layer (`db.ts`, Admin SDK), data model (`schema.ts`), starting data (`seed.ts`), Vercel Blob uploads (`storage.ts`) and publisher
+- `server/` — the ported actions, Firestore database layer (`db.ts`, Admin SDK), data model (`schema.ts`), starting data (`seed.ts`), Vercel Blob uploads (`storage.ts`), the OAuth engine (`oauth.ts` — developer-app credentials, handshakes, token store/refresh/revoke) and publisher (direct YouTube uploads for connected channels)
 - `client/public/library/` — the six What Happens When videos

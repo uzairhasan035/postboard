@@ -36,6 +36,25 @@ import {
   type Db,
 } from "./db.js";
 import { getGoogleClientId } from "./env.js";
+import {
+  OAUTH_ENABLED,
+  PLATFORM_LABELS,
+  TokenDead,
+  buildAuthorizeUrl,
+  completeOAuth,
+  connectionsForUser,
+  deleteConnection,
+  deleteSetting,
+  disconnectChannelInternal,
+  fetchPlatformProfile,
+  freshAccessToken,
+  getConnection,
+  getSetting,
+  oauthDef,
+  pktStamp,
+  setSetting,
+} from "./oauth.js";
+import type { PlatformApp, RefreshResult } from "./actionTypes.js";
 import { dispatchPublish, publishDuePosts, settlePost } from "./publish.js";
 import { putMedia } from "./storage.js";
 import {
@@ -43,6 +62,7 @@ import {
   PLATFORMS,
   POST_STATUSES,
   TARGET_STATUSES,
+  type ChannelConnectionDoc,
   type ChannelDoc,
   type GroupDoc,
   type LibraryItemDoc,
@@ -122,7 +142,10 @@ function blobUrl(key: string | null): string | null {
   return null;
 }
 
-function serChannel(r: ChannelDoc): ChannelOut {
+function serChannel(
+  r: ChannelDoc,
+  conn?: ChannelConnectionDoc | null,
+): ChannelOut {
   return {
     id: r.id,
     platform: r.platform,
@@ -132,6 +155,9 @@ function serChannel(r: ChannelDoc): ChannelOut {
     avatarBlobUrl: blobUrl(r.avatarBlobKey ?? null),
     connected: r.connected === 1,
     connectionNote: r.connectionNote ?? null,
+    oauthConnected: !!conn,
+    lastVerifiedAt: conn ? toIso(conn.verifiedAt) : null,
+    platformAccountId: conn?.accountId ? conn.accountId : null,
     schedule: parseSchedule(r.scheduleJson ?? ""),
     createdAt: toIsoRequired(r.createdAt),
   };
@@ -682,6 +708,7 @@ export const Actions: Record<string, ActionDef> = {
       const channelRows = channelSnap.docs
         .map((d) => d.data() as ChannelDoc)
         .sort((a, b) => a.id - b.id);
+      const connByChannel = await connectionsForUser(db, user.id);
       const posts = await loadPosts(db, user.id);
       const libSnap = await db
         .collection(COLLECTIONS.libraryItems)
@@ -694,7 +721,7 @@ export const Actions: Record<string, ActionDef> = {
         needsAuth: false,
         profile: serProfile(user),
         groups: groupRows.map(serGroup),
-        channels: channelRows.map(serChannel),
+        channels: channelRows.map((r) => serChannel(r, connByChannel.get(r.id) ?? null)),
         posts,
         library: libRows.map(serLibrary),
         stats: {
@@ -838,14 +865,191 @@ export const Actions: Record<string, ActionDef> = {
       await ownedChannel(db, user, args.id);
       if (args.connected) {
         throw new Error(
-          "Connecting needs a real check first — use Connect on the channel and PostBoard will verify the account before marking it connected.",
+          "Connecting happens through the platform's own sign-in — use Connect on the channel and approve PostBoard on the platform; the channel is marked Connected only when that sign-in verifies.",
         );
       }
-      await db
-        .collection(COLLECTIONS.channels)
-        .doc(String(args.id))
-        .update({ connected: 0, connectionNote: null });
+      await disconnectChannelInternal(db, args.id);
       return okResponse;
+    },
+  }),
+
+  disconnectChannel: defineAction({
+    request: z.object({ ...authField, id: z.number().int() }),
+    handler: async (db, args): Promise<Ok> => {
+      const user = await requireUser(db, args.sessionToken);
+      await ownedChannel(db, user, args.id);
+      await disconnectChannelInternal(db, args.id);
+      return okResponse;
+    },
+  }),
+
+  getPlatformApps: defineAction({
+    request: z.object({ ...authField }),
+    handler: async (db, args): Promise<{ apps: PlatformApp[] }> => {
+      await requireUser(db, args.sessionToken);
+      const apps: PlatformApp[] = [];
+      for (const platform of OAUTH_ENABLED) {
+        const clientId = await getSetting(db, `oauth_${platform}_client_id`);
+        const secret = await getSetting(db, `oauth_${platform}_client_secret`);
+        apps.push({
+          platform,
+          label: PLATFORM_LABELS[platform],
+          clientId: clientId ? clientId : null,
+          hasSecret: !!secret,
+          configured: !!clientId && !!secret,
+        });
+      }
+      return { apps };
+    },
+  }),
+
+  savePlatformApp: defineAction({
+    request: z.object({ ...authField,
+      platform: platformEnum,
+      clientId: z.string().trim().min(4).max(300),
+      clientSecret: z.string().trim().max(500).optional(),
+    }),
+    handler: async (db, args): Promise<Ok> => {
+      await requireUser(db, args.sessionToken);
+      if (!OAUTH_ENABLED.includes(args.platform)) {
+        throw new Error(
+          `Real sign-in for ${PLATFORM_LABELS[args.platform as keyof typeof PLATFORM_LABELS]} isn't built into PostBoard yet — only YouTube, Instagram, Facebook and Threads connect for real right now.`,
+        );
+      }
+      await setSetting(db, `oauth_${args.platform}_client_id`, args.clientId);
+      if (args.clientSecret) {
+        await setSetting(db, `oauth_${args.platform}_client_secret`, args.clientSecret);
+      }
+      return okResponse;
+    },
+  }),
+
+  removePlatformApp: defineAction({
+    request: z.object({ ...authField, platform: platformEnum }),
+    handler: async (db, args): Promise<Ok> => {
+      await requireUser(db, args.sessionToken);
+      await deleteSetting(db, `oauth_${args.platform}_client_id`);
+      await deleteSetting(db, `oauth_${args.platform}_client_secret`);
+      return okResponse;
+    },
+  }),
+
+  startChannelOAuth: defineAction({
+    request: z.object({ ...authField,
+      platform: platformEnum,
+      channelId: z.number().int().nullable().default(null),
+      groupId: z.number().int().nullable().default(null),
+      redirectUri: z.string().trim().min(8).max(500),
+    }),
+    handler: async (db, args): Promise<{ authorizeUrl: string; platform: (typeof PLATFORMS)[number] }> => {
+      const user = await requireUser(db, args.sessionToken);
+      const def = oauthDef(args.platform);
+      void def;
+      if (!/^https:\/\//.test(args.redirectUri) && !/^http:\/\/localhost/.test(args.redirectUri)) {
+        throw new Error("The sign-in return address must be an https address.");
+      }
+      if (args.channelId != null) {
+        const ch = await ownedChannel(db, user, args.channelId);
+        if (ch.platform !== args.platform) {
+          throw new Error("That channel belongs to a different platform.");
+        }
+      }
+      if (args.groupId != null) await ownedGroup(db, user, args.groupId);
+      const authorizeUrl = await buildAuthorizeUrl(db, {
+        userId: user.id,
+        platform: args.platform,
+        channelId: args.channelId,
+        groupId: args.groupId,
+        redirectUri: args.redirectUri,
+      });
+      return { authorizeUrl, platform: args.platform };
+    },
+  }),
+
+  completeChannelOAuth: defineAction({
+    request: z.object({ ...authField,
+      code: z.string().trim().min(4).max(4000),
+      state: z.string().trim().min(16).max(300),
+    }),
+    handler: async (db, args, env): Promise<{ channel: ChannelOut; platform: (typeof PLATFORMS)[number] }> => {
+      const user = await requireUser(db, args.sessionToken);
+      const { channel, platform } = await completeOAuth(db, env, {
+        code: args.code,
+        state: args.state,
+        expectedUserId: user.id,
+      });
+      const conn = await getConnection(db, channel.id);
+      return { channel: serChannel(channel, conn), platform };
+    },
+  }),
+
+  refreshChannelConnection: defineAction({
+    request: z.object({ ...authField, id: z.number().int() }),
+    handler: async (db, args): Promise<RefreshResult> => {
+      const user = await requireUser(db, args.sessionToken);
+      const channel = await ownedChannel(db, user, args.id);
+      const now = new Date();
+      const checkedAt = now.toISOString();
+      const label = PLATFORM_LABELS[channel.platform];
+      const conn = await getConnection(db, channel.id);
+      if (!conn) {
+        const message = channel.connected === 1
+          ? `This channel shows as Connected, but that label predates real platform sign-in — PostBoard holds no ${label} sign-in for it, so there is nothing to re-check. Use Connect and sign in with ${label} to verify it for real.`
+          : `This channel has no ${label} sign-in stored, so there is nothing to check. Use Connect to sign in with ${label}.`;
+        await db
+          .collection(COLLECTIONS.channels)
+          .doc(String(channel.id))
+          .update({ connectionNote: `Checked ${pktStamp(now)}: no verified ${label} sign-in is stored for this channel.` });
+        return { status: "no_connection", message, checkedAt };
+      }
+      try {
+        const fresh = await freshAccessToken(db, conn);
+        const profile = await fetchPlatformProfile(channel.platform, fresh.token);
+        await db
+          .collection(COLLECTIONS.channelConnections)
+          .doc(String(channel.id))
+          .update({
+            verifiedAt: Timestamp.fromDate(now),
+            accountId: profile.accountId,
+            accountName: profile.name,
+            accountAvatarUrl: profile.avatarUrl ?? fresh.conn.accountAvatarUrl,
+            updatedAt: Timestamp.fromDate(now),
+          });
+        await db
+          .collection(COLLECTIONS.channels)
+          .doc(String(channel.id))
+          .update({
+            connected: 1,
+            connectionNote: `Connection checked ${pktStamp(now)} — still signed in as ${profile.name}.`,
+          });
+        return {
+          status: "verified",
+          message: `Still connected — ${label} confirmed the sign-in for ${profile.name} at ${pktStamp(now)}.`,
+          checkedAt,
+        };
+      } catch (e) {
+        if (e instanceof TokenDead) {
+          await deleteConnection(db, channel.id);
+          await db
+            .collection(COLLECTIONS.channels)
+            .doc(String(channel.id))
+            .update({
+              connected: 0,
+              connectionNote: `The ${label} sign-in expired or was revoked (found on ${pktStamp(now)}). Use Connect to sign in again.`,
+            });
+          return {
+            status: "expired",
+            message: `The ${label} sign-in for this channel has expired or was revoked, so the channel is now Not connected. Use Connect to sign in again.`,
+            checkedAt,
+          };
+        }
+        const reason = e instanceof Error ? e.message : "unknown error";
+        return {
+          status: "error",
+          message: `Couldn't check the ${label} connection just now (${reason}). The saved sign-in was left as it was — try Refresh again in a moment.`,
+          checkedAt,
+        };
+      }
     },
   }),
 
@@ -854,19 +1058,16 @@ export const Actions: Record<string, ActionDef> = {
     handler: async (db, args): Promise<Ok> => {
       const user = await requireUser(db, args.sessionToken);
       const channel = await ownedChannel(db, user, args.id);
-      // In the Muse original this starts a verification by the user's own
-      // Muse agent, which holds the platform connections. This standalone
-      // copy has no agent and no platform logins, so it cannot verify the
-      // account — it records exactly that, honestly, instead of flipping
+      // Legacy entry point, kept for compatibility. Real connecting now
+      // happens through the platform's own OAuth sign-in (Connect →
+      // startChannelOAuth); this records where to go instead of flipping
       // the channel to Connected on a guess.
-      void channel;
+      const label = PLATFORM_LABELS[channel.platform];
       await db
         .collection(COLLECTIONS.channels)
         .doc(String(args.id))
         .update({
-          connected: 0,
-          connectionNote:
-            "Connection checks run through your Muse agent in the Muse version of PostBoard. This standalone copy holds no platform logins, so it can't verify this account — it stays Not connected here.",
+          connectionNote: `Use Connect and sign in with ${label} — PostBoard marks this channel Connected only when ${label} verifies the sign-in.`,
         });
       return okResponse;
     },
@@ -951,6 +1152,7 @@ export const Actions: Record<string, ActionDef> = {
     handler: async (db, args): Promise<Ok> => {
       const user = await requireUser(db, args.sessionToken);
       await ownedChannel(db, user, args.id);
+      await deleteConnection(db, args.id);
       await db.collection(COLLECTIONS.channels).doc(String(args.id)).delete();
       return okResponse;
     },
@@ -1354,7 +1556,7 @@ export const Actions: Record<string, ActionDef> = {
         }
         await db.collection(COLLECTIONS.posts).doc(String(p.id)).delete();
       }
-      for (const coll of [COLLECTIONS.channels, COLLECTIONS.groups, COLLECTIONS.libraryItems] as const) {
+      for (const coll of [COLLECTIONS.channelConnections, COLLECTIONS.oauthStates, COLLECTIONS.channels, COLLECTIONS.groups, COLLECTIONS.libraryItems] as const) {
         const snap = await db.collection(coll).where("userId", "==", user.id).get();
         for (const d of snap.docs) await d.ref.delete();
       }
