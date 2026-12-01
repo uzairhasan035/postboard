@@ -225,6 +225,8 @@ function pktDayKey(iso: string): string {
   }).format(new Date(iso));
 }
 
+
+
 /* ---------- Timezones (Buffer-style: IANA id, city name, live GMT offset) ---------- */
 
 const DEFAULT_TZ = "Asia/Karachi";
@@ -1403,7 +1405,7 @@ function ProfileAvatar({ profile, size = 36, rounded = "rounded-lg" }: { profile
   );
 }
 
-/* ---------- Public header, footer and Privacy Policy page (/privacy) ---------- */
+/* ---------- Public landing page (signed-out home, Buffer-style layout, PostBoard branding) ---------- */
 
 const LANDING_PLATFORMS: { key: string; label: string }[] = [
   { key: "instagram", label: "Instagram" },
@@ -1446,6 +1448,8 @@ function PostBoardLogo({ dark = false }: { dark?: boolean }) {
     </span>
   );
 }
+
+/* ---------- Shared public header & footer (landing page and privacy page) ---------- */
 
 function LandingHeader({ onLogin, onGetStarted, onGoSection, onLogo }: { onLogin: () => void; onGetStarted: () => void; onGoSection: (id: string) => void; onLogo: () => void }) {
   const [mobileNav, setMobileNav] = useState(false);
@@ -1542,6 +1546,276 @@ function LandingFooter({ onLogin, onGoSection, onPrivacy }: { onLogin: () => voi
     </footer>
   );
 }
+
+function LandingPage({ onLogin, onGetStarted, onPrivacy }: { onLogin: () => void; onGetStarted: () => void; onPrivacy: () => void }) {
+  const [email, setEmail] = useState("");
+  const [emailError, setEmailError] = useState("");
+  const scrollTo = (id: string) => {
+    document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+
+  const submitEmail = () => {
+    const v = email.trim();
+    if (!v || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) {
+      setEmailError("Enter your email address to continue to Google sign-in.");
+      return;
+    }
+    setEmailError("");
+    onGetStarted();
+  };
+
+  const featureCards: { eyebrow: string; title: string; copy: string; pastel: string; isNew?: boolean; art: ReactNode }[] = [
+    {
+      eyebrow: "PUBLISH",
+      title: "Plan and schedule all your content",
+      copy: "Queue posts for every channel in one calendar, set posting times per channel, and let scheduled posts go out on their own.",
+      pastel: "#eef6e2",
+      art: (
+        <div className="grid h-full grid-cols-7 gap-1.5 p-4" aria-hidden>
+          {Array.from({ length: 28 }, (_, i) => (
+            <span key={i} className={`rounded-md ${[3, 9, 15, 22].includes(i) ? "bg-[#a9dd8e]" : "bg-white"} ring-1 ring-[#12291a]/5`} />
+          ))}
+        </div>
+      ),
+    },
+    {
+      eyebrow: "CREATE",
+      title: "Turn ideas into scroll-stopping posts",
+      copy: "Start from an idea or a template, draft the caption once, and shape it per platform with live previews before anything goes out.",
+      pastel: "#fdf3e3",
+      art: (
+        <div className="flex h-full flex-col gap-2 p-4" aria-hidden>
+          <span className="h-3 w-2/3 rounded-full bg-[#12291a]/15" />
+          <span className="h-3 w-full rounded-full bg-[#12291a]/10" />
+          <span className="h-3 w-5/6 rounded-full bg-[#12291a]/10" />
+          <span className="mt-auto h-8 w-28 rounded-full bg-[#a9dd8e]" />
+        </div>
+      ),
+    },
+    {
+      eyebrow: "COMMUNITY",
+      title: "Reply to every comment in one place",
+      copy: "Keep an eye on the conversation across your channels from a single inbox-style view, so nothing your audience says goes unanswered.",
+      pastel: "#e9f1fb",
+      art: (
+        <div className="flex h-full flex-col gap-2 p-4" aria-hidden>
+          <span className="h-9 w-4/5 rounded-2xl rounded-bl-md bg-white ring-1 ring-[#12291a]/5" />
+          <span className="ml-auto h-9 w-3/5 rounded-2xl rounded-br-md bg-[#dcebd0]" />
+          <span className="h-9 w-2/3 rounded-2xl rounded-bl-md bg-white ring-1 ring-[#12291a]/5" />
+        </div>
+      ),
+    },
+    {
+      eyebrow: "INSIGHTS",
+      title: "Analytics that show you your next move",
+      copy: "See what went out, what landed, and where each channel stands — the numbers you need to decide what to post next.",
+      pastel: "#fdeef0",
+      isNew: true,
+      art: (
+        <div className="flex h-full items-end gap-2 p-4" aria-hidden>
+          {[30, 45, 38, 60, 55, 78, 95].map((h, i) => (
+            <span key={i} className="w-full rounded-t-lg bg-[#2e5b3e]" style={{ height: `${h}%` }} />
+          ))}
+        </div>
+      ),
+    },
+  ];
+
+  return (
+    <div className="min-h-screen bg-[#fdfaf1] font-display text-[#12291a] antialiased">
+      <LandingHeader onLogin={onLogin} onGetStarted={onGetStarted} onGoSection={scrollTo} onLogo={() => window.scrollTo({ top: 0, behavior: "smooth" })} />
+
+      {/* Hero */}
+      <section className="relative overflow-hidden" style={{ backgroundImage: "linear-gradient(to right, rgba(18,41,26,0.055) 1px, transparent 1px), linear-gradient(to bottom, rgba(18,41,26,0.055) 1px, transparent 1px)", backgroundSize: "44px 44px" }}>
+        <div className="pointer-events-none absolute inset-0 hidden xl:block" aria-hidden>
+          <span className="absolute left-[6%] top-24 rotate-[-8deg]"><span className="flex h-16 w-16 items-center justify-center rounded-2xl bg-white shadow-[0_10px_30px_rgba(18,41,26,0.12)]"><BrandBadge k="instagram" size={38} /></span></span>
+          <span className="absolute left-[13%] top-64 rotate-[6deg]"><span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-white shadow-[0_10px_30px_rgba(18,41,26,0.12)]"><BrandBadge k="facebook" size={34} /></span></span>
+          <span className="absolute right-[7%] top-28 rotate-[7deg]"><span className="flex h-16 w-16 items-center justify-center rounded-2xl bg-white shadow-[0_10px_30px_rgba(18,41,26,0.12)]"><BrandBadge k="youtube" size={38} /></span></span>
+          <span className="absolute right-[14%] top-72 rotate-[-6deg]"><span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-white shadow-[0_10px_30px_rgba(18,41,26,0.12)]"><BrandBadge k="tiktok" size={34} /></span></span>
+          <span className="absolute bottom-16 left-[9%] rotate-[5deg]"><span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-white shadow-[0_10px_30px_rgba(18,41,26,0.12)]"><BrandBadge k="linkedin" size={28} /></span></span>
+          <span className="absolute bottom-24 right-[9%] rotate-[-5deg]"><span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-white shadow-[0_10px_30px_rgba(18,41,26,0.12)]"><BrandBadge k="threads" size={28} /></span></span>
+          <span className="absolute left-[22%] top-16 rotate-[10deg]"><span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-white shadow-[0_10px_30px_rgba(18,41,26,0.12)]"><BrandBadge k="x" size={26} /></span></span>
+        </div>
+        <div className="relative mx-auto max-w-3xl px-4 pb-16 pt-14 text-center sm:px-6 sm:pt-20">
+          <h1 className="font-display text-5xl font-black tracking-tight sm:text-6xl">PostBoard</h1>
+          <h2 className="mt-3 font-display text-3xl font-black leading-tight tracking-tight sm:text-[40px]">Your social media workspace</h2>
+          <p className="mx-auto mt-5 max-w-xl text-lg leading-relaxed text-[#4a5d50]">
+            Plan, create and publish to every platform from one calm workspace — and plug in the tools you already use, so posting stops being a tab-juggling act.
+          </p>
+          <form className="mx-auto mt-8 flex max-w-lg flex-col gap-2 sm:flex-row" onSubmit={(e) => { e.preventDefault(); submitEmail(); }}>
+            <label className="sr-only" htmlFor="landing-email">Email address</label>
+            <input id="landing-email" type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="Enter your email address" autoComplete="email" className="min-h-[52px] flex-1 rounded-full border border-[#12291a]/20 bg-white px-5 text-base text-[#12291a] placeholder:text-[#7a8a7e] focus:border-[#5c8a3c] focus:outline-none focus:ring-2 focus:ring-[#a9dd8e]" />
+            <button type="submit" className="min-h-[52px] shrink-0 rounded-full bg-[#a9dd8e] px-6 font-display text-base font-bold text-[#14240c] hover:bg-[#b9e79e]">Get started for free</button>
+          </form>
+          {emailError ? <p role="alert" className="mt-2 text-sm font-medium text-[#b3372a]">{emailError}</p> : null}
+          <p className="mt-3 text-sm text-[#7a8a7e]">Free forever · No credit card needed · Sign in with Google</p>
+          <div className="mt-8 flex items-center justify-center gap-2 sm:hidden" aria-hidden>
+            {LANDING_PLATFORMS.map((p) => (<BrandBadge key={p.key} k={p.key} size={34} />))}
+          </div>
+        </div>
+      </section>
+
+      {/* Logo strip line */}
+      <section className="border-y border-[#12291a]/8 bg-white/60">
+        <p className="mx-auto max-w-4xl px-4 py-6 text-center text-[15px] font-medium leading-relaxed text-[#4a5d50] sm:px-6">
+          Made for creators, small brands and agencies who would rather spend their time making things than copy-pasting posts between apps.
+        </p>
+      </section>
+      {/* Core features */}
+      <section id="features" className="mx-auto max-w-7xl scroll-mt-24 px-4 py-16 sm:px-6 sm:py-20">
+        <h2 className="mx-auto max-w-2xl text-center font-display text-3xl font-black tracking-tight sm:text-4xl">Your all-in-one social media management platform</h2>
+        <p className="mx-auto mt-4 max-w-xl text-center text-lg leading-relaxed text-[#4a5d50]">Everything lives in one workspace: the calendar, the composer, the conversation and the numbers.</p>
+        <div className="mt-10 grid gap-5 md:grid-cols-2">
+          {featureCards.map((card) => (
+            <article key={card.eyebrow} className="overflow-hidden rounded-[28px] bg-white shadow-[0_8px_30px_rgba(18,41,26,0.07)] ring-1 ring-[#12291a]/5">
+              <div className="h-44 sm:h-52" style={{ background: card.pastel }}>{card.art}</div>
+              <div className="p-6 sm:p-7">
+                <p className="flex items-center gap-2 text-xs font-black tracking-[0.16em] text-[#5c8a3c]">
+                  {card.eyebrow}
+                  {card.isNew ? <span className="rounded-full bg-[#12291a] px-2 py-0.5 text-[10px] font-black tracking-[0.1em] text-[#c9ecb2]">NEW</span> : null}
+                </p>
+                <h3 className="mt-2 font-display text-2xl font-black leading-snug tracking-tight">{card.title}</h3>
+                <p className="mt-2 leading-relaxed text-[#4a5d50]">{card.copy}</p>
+                <button type="button" onClick={onGetStarted} className="mt-4 min-h-10 rounded-full px-2 py-1 font-display text-[15px] font-bold text-[#12291a] underline decoration-[#a9dd8e] decoration-[3px] underline-offset-4 hover:decoration-[#5c8a3c]">Learn more →</button>
+              </div>
+            </article>
+          ))}
+        </div>
+
+        <h3 className="mt-16 text-center font-display text-2xl font-black tracking-tight sm:text-3xl">…and so much more!</h3>
+        <div id="more" className="mt-8 grid scroll-mt-24 gap-5 sm:grid-cols-3">
+          {[
+            { title: "Collaborate", copy: "Groups keep each brand's channels together, so a team can work on Leonida Nights and What Happens When side by side without mixing them up." },
+            { title: "Mobile app", copy: "PostBoard runs in the browser on your phone: check the calendar, queue a post and reply on the go, with the same account on every device." },
+            { title: "AI assistant", copy: "Stuck on a caption? Ask the built-in assistant to draft one from your idea, then edit it into your own voice before it goes anywhere." },
+          ].map((c) => (
+            <article key={c.title} className="rounded-[24px] bg-white p-6 shadow-[0_8px_30px_rgba(18,41,26,0.07)] ring-1 ring-[#12291a]/5">
+              <h4 className="font-display text-xl font-black tracking-tight">{c.title}</h4>
+              <p className="mt-2 leading-relaxed text-[#4a5d50]">{c.copy}</p>
+              <button type="button" onClick={onGetStarted} className="mt-4 min-h-10 rounded-full px-2 py-1 font-display text-[15px] font-bold text-[#12291a] underline decoration-[#a9dd8e] decoration-[3px] underline-offset-4 hover:decoration-[#5c8a3c]">Learn more →</button>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      {/* Connect accounts band */}
+      <section id="connect" className="mx-auto max-w-7xl scroll-mt-24 px-4 pb-16 sm:px-6 sm:pb-20">
+        <div className="rounded-[28px] bg-[#efe9da] px-6 py-10 text-center sm:px-10">
+          <h2 className="font-display text-2xl font-black tracking-tight sm:text-3xl">Connect the accounts you already have</h2>
+          <p className="mx-auto mt-3 max-w-xl leading-relaxed text-[#4a5d50]">PostBoard works with the seven platforms below. Add a channel for each account and post to all of them from one composer.</p>
+          <ul className="mt-8 flex flex-wrap items-center justify-center gap-3 sm:gap-4" aria-label="Supported platforms">
+            {LANDING_PLATFORMS.map((p) => (
+              <li key={p.key}>
+                <button type="button" onClick={onGetStarted} aria-label={`Connect ${p.label} — get started`} className="flex flex-col items-center gap-2 rounded-3xl bg-white px-4 py-4 shadow-[0_6px_20px_rgba(18,41,26,0.08)] transition hover:-translate-y-0.5">
+                  <BrandBadge k={p.key} size={44} />
+                  <span className="text-[13px] font-bold text-[#12291a]">{p.label}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      </section>
+
+      {/* AI Assistant panel */}
+      <section id="ai-assistant" className="mx-auto max-w-7xl scroll-mt-24 px-4 pb-16 sm:px-6 sm:pb-20">
+        <div className="rounded-[28px] bg-[#12291a] px-6 py-10 text-white sm:px-10 sm:py-12">
+          <div className="flex flex-wrap items-start justify-between gap-6">
+            <div className="max-w-xl">
+              <p className="text-xs font-black tracking-[0.16em] text-[#a9dd8e]">AI ASSISTANT</p>
+              <h2 className="mt-2 font-display text-3xl font-black tracking-tight">From blank page to posted, with a hand</h2>
+              <p className="mt-3 leading-relaxed text-[#c3d2c6]">The assistant lives inside the composer. It drafts captions and hashtags from your idea — you stay in charge of every word that goes out.</p>
+              <div className="mt-6 flex flex-wrap gap-3">
+                <button type="button" onClick={onGetStarted} className="min-h-11 rounded-full bg-[#a9dd8e] px-5 font-display text-[15px] font-bold text-[#14240c] hover:bg-[#b9e79e]">Learn more</button>
+                <button type="button" onClick={() => scrollTo("resources")} className="min-h-11 rounded-full border-2 border-white/40 px-5 font-display text-[15px] font-bold text-white hover:bg-white/10">Read documentation</button>
+              </div>
+            </div>
+          </div>
+          <ol className="mt-10 grid gap-4 sm:grid-cols-3">
+            {[
+              { n: "1", t: "Ask", c: "Tell the assistant the topic — a new video, a clip, a question for your followers." },
+              { n: "2", t: "Plan", c: "Get a caption and hashtags back, shape them per platform, and pick the channels and time." },
+              { n: "3", t: "Post", c: "Queue it into the next free slot or schedule it — PostBoard sends it out when the time comes." },
+            ].map((s) => (
+              <li key={s.n} className="rounded-3xl bg-white/8 p-5 ring-1 ring-white/10">
+                <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[#a9dd8e] font-display text-base font-black text-[#14240c]">{s.n}</span>
+                <h3 className="mt-3 font-display text-xl font-black">{s.t}</h3>
+                <p className="mt-1.5 text-[15px] leading-relaxed text-[#c3d2c6]">{s.c}</p>
+              </li>
+            ))}
+          </ol>
+        </div>
+      </section>
+
+      {/* Support */}
+      <section id="support" className="mx-auto max-w-7xl scroll-mt-24 px-4 pb-16 sm:px-6 sm:pb-20">
+        <div className="grid items-center gap-8 md:grid-cols-2">
+          <div>
+            <p className="text-xs font-black tracking-[0.16em] text-[#5c8a3c]">SUPPORT</p>
+            <h2 className="mt-2 font-display text-3xl font-black tracking-tight">Help that speaks plainly</h2>
+            <p className="mt-3 leading-relaxed text-[#4a5d50]">PostBoard is a personal workspace, so the help is personal too: short answers, honest notes on what is connected and what is not, and nothing hidden behind a sales call.</p>
+            <button type="button" onClick={onLogin} className="mt-5 min-h-11 rounded-full border-2 border-[#12291a] px-5 font-display text-[15px] font-bold text-[#12291a] hover:bg-[#12291a] hover:text-white">Log in for help &amp; support</button>
+          </div>
+          <div className="rounded-[28px] bg-white p-6 shadow-[0_8px_30px_rgba(18,41,26,0.07)] ring-1 ring-[#12291a]/5 sm:p-7">
+            <h3 className="font-display text-lg font-black">Common questions</h3>
+            <ul className="mt-3 space-y-3 text-[15px] leading-relaxed text-[#4a5d50]">
+              <li><strong className="text-[#12291a]">How do I sign in?</strong> With Google — there is no PostBoard password to remember or lose.</li>
+              <li><strong className="text-[#12291a]">Can anyone use it?</strong> Yes — sign in with your own Google account and you get your own channels, posts and library.</li>
+              <li><strong className="text-[#12291a]">Do scheduled posts send themselves?</strong> Yes — due posts are picked up and sent automatically.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      {/* Resources */}
+      <section id="resources" className="mx-auto max-w-7xl scroll-mt-24 px-4 pb-16 sm:px-6 sm:pb-20">
+        <h2 className="text-center font-display text-3xl font-black tracking-tight">Resources to grow with</h2>
+        <p className="mx-auto mt-3 max-w-xl text-center leading-relaxed text-[#4a5d50]">Short, practical reads written for the way PostBoard is actually used.</p>
+        <div className="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
+          {[
+            { tag: "GETTING STARTED", title: "Your first week on PostBoard", copy: "Connect a channel, set its posting times, and queue your first posts." },
+            { tag: "PUBLISHING", title: "A posting rhythm you can keep", copy: "Two or three fixed slots a week beat a burst of posts followed by silence." },
+            { tag: "CREATING", title: "Hook the first two seconds", copy: "Open on the payoff, put the question on screen, explain after the hook lands." },
+            { tag: "INSIGHTS", title: "Read numbers without guessing", copy: "Compare like with like: same channel, same format, similar time of day." },
+            { tag: "WORKFLOW", title: "One caption, every channel", copy: "Write the core once, then trim per platform instead of starting over." },
+          ].map((r) => (
+            <article key={r.title} className="flex flex-col rounded-[24px] bg-white p-5 shadow-[0_8px_30px_rgba(18,41,26,0.07)] ring-1 ring-[#12291a]/5">
+              <p className="text-[11px] font-black tracking-[0.14em] text-[#5c8a3c]">{r.tag}</p>
+              <h3 className="mt-2 font-display text-lg font-black leading-snug">{r.title}</h3>
+              <p className="mt-2 flex-1 text-[15px] leading-relaxed text-[#4a5d50]">{r.copy}</p>
+              <button type="button" onClick={onGetStarted} className="mt-4 self-start rounded-full px-1 py-1 font-display text-sm font-bold text-[#12291a] underline decoration-[#a9dd8e] decoration-[3px] underline-offset-4 hover:decoration-[#5c8a3c]">Read in PostBoard →</button>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      {/* About */}
+      <section id="about" className="mx-auto max-w-4xl scroll-mt-24 px-4 pb-16 text-center sm:px-6 sm:pb-20">
+        <p className="text-xs font-black tracking-[0.16em] text-[#5c8a3c]">ABOUT POSTBOARD</p>
+        <h2 className="mt-2 font-display text-3xl font-black tracking-tight">One workspace for all of it</h2>
+        <p className="mx-auto mt-4 max-w-2xl text-lg leading-relaxed text-[#4a5d50]">
+          PostBoard was built for running more than one channel without the chaos: groups for each brand, a library of ready media, a calendar that fills itself into posting slots, and insights that point at the next move. Whether it is one creator or a small team, the work stays in one place.
+        </p>
+      </section>
+
+      {/* Final CTA */}
+      <section id="pricing" className="mx-auto max-w-7xl scroll-mt-24 px-4 pb-16 sm:px-6 sm:pb-20">
+        <div className="rounded-[28px] bg-[#a9dd8e] px-6 py-12 text-center sm:px-10">
+          <h2 className="mx-auto max-w-2xl font-display text-3xl font-black tracking-tight text-[#12291a] sm:text-4xl">Grow your social presence with confidence</h2>
+          <p className="mt-3 text-lg text-[#33513d]">No credit card needed. Free forever.</p>
+          <form className="mx-auto mt-7 flex max-w-lg flex-col gap-2 sm:flex-row" onSubmit={(e) => { e.preventDefault(); submitEmail(); }}>
+            <label className="sr-only" htmlFor="landing-email-cta">Email address</label>
+            <input id="landing-email-cta" type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="Enter your email address" autoComplete="email" className="min-h-[52px] flex-1 rounded-full border border-[#12291a]/25 bg-white px-5 text-base text-[#12291a] placeholder:text-[#7a8a7e] focus:border-[#12291a] focus:outline-none" />
+            <button type="submit" className="min-h-[52px] shrink-0 rounded-full bg-[#12291a] px-6 font-display text-base font-bold text-white hover:bg-[#1d3d29]">Get started for free</button>
+          </form>
+        </div>
+      </section>
+
+      <LandingFooter onLogin={onLogin} onGoSection={scrollTo} onPrivacy={onPrivacy} />
+    </div>
+  );
+}
+
+/* ---------- Privacy Policy page (public, /privacy) ---------- */
 
 function PrivacyPage({ onLogin, onGetStarted, onGoSection }: { onLogin: () => void; onGetStarted: () => void; onGoSection: (id: string) => void }) {
   const toTop = () => window.scrollTo({ top: 0, behavior: "smooth" });
@@ -1640,7 +1914,7 @@ function PrivacyPage({ onLogin, onGetStarted, onGoSection }: { onLogin: () => vo
   );
 }
 
-function LoginScreen({ onSignedIn, onPrivacy }: { onSignedIn: (token: string, profile: Profile) => void; onPrivacy: () => void }) {
+function SignInPage({ onSignedIn, onBack, onPrivacy }: { onSignedIn: (token: string, profile: Profile) => void; onBack: () => void; onPrivacy: () => void }) {
   const queryClient = useQueryClient();
   const cfg = useQuery({ queryKey: ["auth-config"], queryFn: () => api.getAuthConfig({}) });
   const clientId = cfg.data?.googleClientId ?? null;
@@ -1649,12 +1923,9 @@ function LoginScreen({ onSignedIn, onPrivacy }: { onSignedIn: (token: string, pr
   const [setupBusy, setSetupBusy] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [troubleOpen, setTroubleOpen] = useState(false);
+  const [createHint, setCreateHint] = useState(false);
   const [legalNote, setLegalNote] = useState<string | null>(null);
-
-  const legalNotes: Record<string, string> = {
-    Terms: "PostBoard is your own social media workspace. You sign in with Google, connect your own channels, and stay in control of everything you schedule and publish from it.",
-    Security: "Sign-in is verified by Google itself — PostBoard checks Google's signed ID token before opening your account, and each device gets its own session you can end by logging out.",
-  };
 
   const handleAccessToken = async (accessToken: string) => {
     setError("");
@@ -1764,20 +2035,38 @@ function LoginScreen({ onSignedIn, onPrivacy }: { onSignedIn: (token: string, pr
     }
   };
 
+  const legalNotes: Record<string, string> = {
+    Terms: "PostBoard is your own social media workspace. You sign in with Google, connect your own channels, and stay in control of everything you schedule and publish from it.",
+    Security: "Sign-in is verified by Google itself — PostBoard checks Google's signed ID token before opening your account, and each device gets its own session you can end by logging out.",
+  };
+
   return (
-    <div className="flex min-h-screen items-center justify-center bg-[#0a0a0a] px-4 py-10 text-zinc-100">
-      <div className="w-full max-w-sm">
-        <div className="rounded-2xl border border-[#2b2b2b] bg-[#1b1b1b] p-6 text-center shadow-2xl sm:p-8">
-          <span className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-[#a9dd8e] text-[#14240c]">
+    <div className="flex min-h-screen flex-col bg-[#0b0f0c] text-zinc-100 lg:flex-row">
+      {/* LEFT — sign-in panel */}
+      <div className="relative flex w-full flex-col px-5 py-6 sm:px-8 lg:w-1/2 lg:py-8">
+        <button type="button" onClick={onBack} className="self-start rounded-full px-2 py-1 text-sm font-medium text-zinc-400 hover:bg-white/5 hover:text-zinc-100" aria-label="Back to PostBoard home">
+          ← PostBoard home
+        </button>
+        <div className="mx-auto flex w-full max-w-[380px] flex-1 flex-col justify-center py-10">
+          <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-[#a9dd8e] text-[#14240c]">
             <GridDots />
           </span>
-          <h1 className="mt-4 font-display text-2xl font-black tracking-tight">Log in to PostBoard</h1>
-          <p className="mt-2 text-sm leading-relaxed text-zinc-400">
-            Sign in with your Google account to see your channels, posts and library — on this device or any other.
+          <p className="mt-3 text-center font-display text-lg font-black tracking-tight text-white">PostBoard</p>
+          <h1 className="mt-8 text-center font-display text-[32px] font-black leading-tight tracking-tight text-white">Log in to PostBoard</h1>
+          <p className="mt-3 text-center text-[15px] leading-relaxed text-zinc-400">
+            New to PostBoard?{" "}
+            <button type="button" onClick={() => setCreateHint((v) => !v)} aria-expanded={createHint} className="font-semibold text-[#a9dd8e] underline-offset-2 hover:underline">
+              Create an account
+            </button>
           </p>
+          {createHint ? (
+            <p className="mt-3 rounded-xl bg-[#1c241b] px-4 py-3 text-center text-sm leading-relaxed text-zinc-300">
+              There is no separate sign-up form — use the Google button below and your PostBoard account is created automatically the first time you sign in.
+            </p>
+          ) : null}
 
           {cfg.isLoading ? (
-            <p className="mt-6 text-sm text-zinc-500">Loading sign-in…</p>
+            <p className="mt-8 text-center text-sm text-zinc-500">Loading sign-in…</p>
           ) : clientId ? (
             <>
               <button
@@ -1785,21 +2074,21 @@ function LoginScreen({ onSignedIn, onPrivacy }: { onSignedIn: (token: string, pr
                 onClick={startGoogleSignIn}
                 disabled={busy}
                 aria-label="Sign in with Google"
-                className="mt-6 flex min-h-12 w-full items-center justify-center gap-3 rounded-full bg-white px-4 py-2 text-[15px] font-semibold text-[#1f1f1f] shadow-sm transition hover:bg-zinc-100 disabled:cursor-wait disabled:opacity-70"
+                className="mt-8 flex min-h-12 w-full items-center justify-center gap-3 rounded-full bg-white px-4 py-2 text-[15px] font-semibold text-[#1f1f1f] shadow-sm transition hover:bg-zinc-100 disabled:cursor-wait disabled:opacity-70"
               >
                 <GoogleGLogo />
                 Sign in with Google
               </button>
-              {busy ? <p className="mt-3 text-sm text-zinc-400">Signing you in…</p> : null}
-              {error ? <p role="alert" className="mt-3 text-sm text-red-400">{error}</p> : null}
-              <p className="mt-5 text-xs leading-relaxed text-zinc-500">
-                Google verifies your sign-in and PostBoard receives your name, email and profile picture from Google. First time? Your account is created automatically, and a new account starts empty. No password is stored.
+              {busy ? <p className="mt-3 text-center text-sm text-zinc-400">Signing you in…</p> : null}
+              {error ? <p role="alert" className="mt-3 text-center text-sm text-red-400">{error}</p> : null}
+              <p className="mt-5 text-center text-xs leading-relaxed text-zinc-500">
+                Google verifies your sign-in and PostBoard receives your name, email and profile picture from Google. A new account starts empty. No password is stored.
               </p>
             </>
           ) : (
-            <div className="mt-5 text-left">
-              <p className="rounded-lg bg-[#262626] px-3.5 py-3 text-sm leading-relaxed text-zinc-300">
-                One-time setup: PostBoard signs you in through your own Google project, so Google — not PostBoard — checks who you are.
+            <div className="mt-6 text-left">
+              <p className="rounded-xl bg-[#1c1c1c] px-4 py-3 text-sm leading-relaxed text-zinc-300">
+                One-time setup: PostBoard signs you in through your own Google project, so Google — not PostBoard — checks who you are. Once the client ID below is saved, this form disappears and sign-in is just the Google button.
               </p>
               <ol className="mt-3 list-decimal space-y-1.5 pl-5 text-sm leading-relaxed text-zinc-400">
                 <li>Open <span className="text-zinc-200">Google Cloud Console → APIs &amp; Services → Credentials</span>.</li>
@@ -1816,27 +2105,73 @@ function LoginScreen({ onSignedIn, onPrivacy }: { onSignedIn: (token: string, pr
               </button>
             </div>
           )}
+
+          <div className="mt-6 text-center">
+            <button type="button" onClick={() => setTroubleOpen((v) => !v)} aria-expanded={troubleOpen} className="text-sm font-medium text-zinc-300 underline-offset-2 hover:text-white hover:underline">
+              Trouble logging in?
+            </button>
+            {troubleOpen ? (
+              <div className="mt-3 rounded-xl bg-[#1c1c1c] px-4 py-3 text-left text-sm leading-relaxed text-zinc-300">
+                <p>PostBoard has no password — Google handles sign-in. If the button does not appear, check your connection and reload. If Google says this app is not verified for your account, the account needs to be allowed in the Google project, or use the Google account the workspace was set up with.</p>
+                <p className="mt-2">Signed in on the wrong account? Log out from the organisation menu inside PostBoard, then sign in again and pick the right Google account.</p>
+              </div>
+            ) : null}
+          </div>
         </div>
-        <p className="mt-4 text-center text-xs text-zinc-600">PostBoard · Unlimited channels and posts</p>
-        <nav aria-label="Legal" className="mt-3 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-[13px] text-zinc-500">
-          {(["Terms of Service", "Privacy Policy", "Security"] as const).map((label, i) => (
-            <span key={label} className="inline-flex items-center gap-2">
-              {i > 0 ? <span aria-hidden>·</span> : null}
-              {label === "Privacy Policy" ? (
-                <a href="/privacy" onClick={(e) => { e.preventDefault(); onPrivacy(); }} className="rounded px-1 py-0.5 hover:text-zinc-200">
-                  {label}
-                </a>
-              ) : (
-                <button type="button" onClick={() => setLegalNote(legalNote === label ? null : label)} aria-expanded={legalNote === label} className="rounded px-1 py-0.5 hover:text-zinc-200">
-                  {label}
-                </button>
-              )}
-            </span>
-          ))}
-        </nav>
-        {legalNote ? (
-          <p className="mx-auto mt-2 max-w-[380px] text-center text-[13px] leading-relaxed text-zinc-400">{legalNotes[legalNote === "Terms of Service" ? "Terms" : "Security"]}</p>
-        ) : null}
+        <div className="mx-auto w-full max-w-[380px] lg:mx-0">
+          <nav aria-label="Legal" className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-zinc-500">
+            {(["Terms of Service", "Privacy Policy", "Security"] as const).map((label, i) => (
+              <span key={label} className="inline-flex items-center gap-2">
+                {i > 0 ? <span aria-hidden>·</span> : null}
+                {label === "Privacy Policy" ? (
+                  <a href="#/privacy" onClick={(e) => { e.preventDefault(); onPrivacy(); }} className="rounded px-1 py-0.5 hover:text-zinc-200">
+                    {label}
+                  </a>
+                ) : (
+                  <button type="button" onClick={() => setLegalNote(legalNote === label ? null : label)} aria-expanded={legalNote === label} className="rounded px-1 py-0.5 hover:text-zinc-200">
+                    {label}
+                  </button>
+                )}
+              </span>
+            ))}
+          </nav>
+          {legalNote ? (
+            <p className="mt-2 max-w-[380px] text-[13px] leading-relaxed text-zinc-400">{legalNotes[legalNote === "Terms of Service" ? "Terms" : "Security"]}</p>
+          ) : null}
+        </div>
+      </div>
+
+      {/* RIGHT — Insights showcase panel */}
+      <div className="hidden w-1/2 p-4 lg:block" aria-hidden>
+        <div className="relative flex h-full min-h-[640px] flex-col overflow-hidden rounded-[28px] bg-[#dff0cf] p-8 text-[#12291a]">
+          <div className="relative mx-auto mt-6 w-full max-w-[430px] rounded-3xl bg-white p-5 shadow-[0_18px_50px_rgba(18,41,26,0.14)]">
+            <div className="flex items-end justify-between gap-1.5 px-1" role="img" aria-label="Bar chart of channel performance climbing over time">
+              {[26, 34, 30, 44, 40, 56, 52, 68, 64, 84, 78, 98].map((h, i) => (
+                <div key={i} className="flex w-full flex-col items-center gap-1">
+                  <div className="flex w-full flex-col overflow-hidden rounded-t-md" style={{ height: `${h * 1.5}px` }}>
+                    <div className="bg-[#2e5b3e]" style={{ height: "55%" }} />
+                    <div className="bg-[#a9dd8e]" style={{ height: "45%" }} />
+                  </div>
+                </div>
+              ))}
+            </div>
+            <svg className="pointer-events-none absolute left-6 right-6 top-4 h-[130px] w-[calc(100%-3rem)]" viewBox="0 0 380 130" fill="none" aria-hidden>
+              <path d="M6 112 C 70 100, 110 92, 160 74 S 280 38, 368 14" stroke="#12291a" strokeWidth="2.5" strokeDasharray="1 7" strokeLinecap="round" />
+              <path d="M368 14 l-14 1 M368 14 l-3 13" stroke="#12291a" strokeWidth="2.5" strokeLinecap="round" />
+            </svg>
+            <span className="absolute -left-3 top-8 rounded-full bg-white px-3 py-1.5 text-xs font-bold text-[#12291a] shadow-md ring-1 ring-black/5">Impressions</span>
+            <span className="absolute -right-3 top-24 rounded-full bg-white px-3 py-1.5 text-xs font-bold text-[#12291a] shadow-md ring-1 ring-black/5">Followers</span>
+          </div>
+          <div className="mx-auto mt-5 w-full max-w-[430px] rounded-2xl bg-white px-5 py-4 shadow-[0_10px_30px_rgba(18,41,26,0.10)]">
+            <p className="text-[11px] font-black tracking-[0.14em] text-[#5c7a63]">YOUR WEEKLY TAKEAWAY</p>
+            <p className="mt-1.5 text-sm leading-relaxed text-[#33513d]">See which channels are climbing, which posts carried the week, and what to post next — gathered from the channels you connect.</p>
+          </div>
+          <div className="mx-auto mt-auto w-full max-w-[430px] pb-2 pt-10 text-center">
+            <span className="inline-flex rounded-full bg-[#12291a] px-3 py-1 text-[11px] font-black tracking-[0.12em] text-[#c9ecb2]">NEW</span>
+            <h2 className="mt-4 font-display text-4xl font-black tracking-tight">Introducing Insights</h2>
+            <p className="mt-2 text-base text-[#33513d]">Analytics that show you your next move</p>
+          </div>
+        </div>
       </div>
     </div>
   );
@@ -3418,8 +3753,17 @@ function saveLocal(key: string, value: unknown) {
   try { window.localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage unavailable */ }
 }
 
-function CreateView({ onUseTemplate, onNewPost, initialTab }: { onUseTemplate: (text: string) => void; onNewPost: () => void; initialTab?: "ideas" | "templates" | "feeds" }) {
-  const [tab, setTab] = useState<"ideas" | "templates" | "feeds">(initialTab ?? "ideas");
+function CreateView({ onUseTemplate, onNewPost, initialTab, onTabChange }: { onUseTemplate: (text: string) => void; onNewPost: () => void; initialTab?: "ideas" | "templates" | "feeds"; onTabChange?: (tab: "ideas" | "templates" | "feeds") => void }) {
+  const [tab, setTabState] = useState<"ideas" | "templates" | "feeds">(initialTab ?? "ideas");
+  // The tab also lives in the URL: follow it when Back/Forward or a deep
+  // link changes it, and report tab clicks up so the URL can follow.
+  useEffect(() => {
+    if (initialTab) setTabState(initialTab);
+  }, [initialTab]);
+  const setTab = (t: "ideas" | "templates" | "feeds") => {
+    setTabState(t);
+    onTabChange?.(t);
+  };
   const [ideas, setIdeas] = useState<Idea[]>(() => loadLocal<Idea[]>("postboard-ideas", []));
   const [groups, setGroups] = useState<string[]>(() => loadLocal<string[]>("postboard-idea-groups", IDEA_GROUPS_DEFAULT));
   const [boardMode, setBoardMode] = useState<"board" | "gallery">("board");
@@ -3604,9 +3948,17 @@ function CreateView({ onUseTemplate, onNewPost, initialTab }: { onUseTemplate: (
 
 /* ---------- Community (Buffer audit item 6) ---------- */
 
-function CommunityView({ posts, channels, onGoChannels, focusChannelId, onRefresh }: { posts: Post[]; channels: Channel[]; onGoChannels: () => void; focusChannelId?: number | null; onRefresh?: () => void }) {
+function CommunityView({ posts, channels, onGoChannels, focusChannelId, onRefresh, initialTab, onTabChange }: { posts: Post[]; channels: Channel[]; onGoChannels: () => void; focusChannelId?: number | null; onRefresh?: () => void; initialTab?: "comments" | "mentions"; onTabChange?: (tab: "comments" | "mentions") => void }) {
   const [mode, setMode] = useState<"post" | "list">("post");
-  const [tab, setTab] = useState<"comments" | "mentions">("comments");
+  const [tab, setTabState] = useState<"comments" | "mentions">(initialTab ?? "comments");
+  // The inbox tab also lives in the URL (see the hash-routing block).
+  useEffect(() => {
+    if (initialTab) setTabState(initialTab);
+  }, [initialTab]);
+  const setTab = (t: "comments" | "mentions") => {
+    setTabState(t);
+    onTabChange?.(t);
+  };
   const [channelSel, setChannelSel] = useState(focusChannelId ? String(focusChannelId) : "");
   const [search, setSearch] = useState("");
   const [refreshedAt, setRefreshedAt] = useState("");
@@ -3721,7 +4073,7 @@ function CommunityView({ posts, channels, onGoChannels, focusChannelId, onRefres
 
 /* ---------- Insights, full (Buffer audit item 7) ---------- */
 
-function InsightsFull({ posts, channels, stats, focusChannelId }: { posts: Post[]; channels: Channel[]; stats: Dashboard["stats"] | undefined; focusChannelId?: number | null }) {
+function InsightsFull({ posts, channels, stats, focusChannelId, initialDetailId, onDetailChange }: { posts: Post[]; channels: Channel[]; stats: Dashboard["stats"] | undefined; focusChannelId?: number | null; initialDetailId?: number | null; onDetailChange?: (id: number | null) => void }) {
   const [range, setRange] = useState("7");
   const [customFrom, setCustomFrom] = useState("");
   const [customTo, setCustomTo] = useState("");
@@ -3731,7 +4083,15 @@ function InsightsFull({ posts, channels, stats, focusChannelId }: { posts: Post[
   const [tagFilter, setTagFilter] = useState("");
   const [appliedRange, setAppliedRange] = useState<{ from: string; to: string } | null>(null);
   const [rangeMsg, setRangeMsg] = useState("");
-  const [detailChannelId, setDetailChannelId] = useState<number | null>(null);
+  const [detailChannelId, setDetailChannelIdState] = useState<number | null>(initialDetailId ?? null);
+  // The expanded channel also lives in the URL (see the hash-routing block).
+  useEffect(() => {
+    setDetailChannelIdState(initialDetailId ?? null);
+  }, [initialDetailId]);
+  const setDetailChannelId = (id: number | null) => {
+    setDetailChannelIdState(id);
+    onDetailChange?.(id);
+  };
   const published = posts.filter((p) => p.status === "published" || p.status === "partial");
   const rangedPublished = published.filter((p) => {
     if (chanFilter && !p.targets.some((t) => t.channelId === Number(chanFilter))) return false;
@@ -3911,10 +4271,11 @@ function InsightsFull({ posts, channels, stats, focusChannelId }: { posts: Post[
 
 type SettingsSection = "profile" | "preferences" | "notifications" | "org-general" | "org-channels" | "team" | "tags" | "channel-groups" | "saved-replies" | "api" | "apps" | "beta" | "refer" | "integrations";
 
-function SettingsFullView({ orgName, email, channels, groups, posts, betaOn, onToggleBeta, onSaveOrg, onGo, profile, onAccountDeleted, onViewCalendar }: {
+function SettingsFullView({ orgName, email, channels, groups, posts, betaOn, onToggleBeta, onSaveOrg, onGo, profile, onAccountDeleted, onViewCalendar, initialSection, onSectionChange }: {
   orgName: string; email: string; channels: Channel[]; groups: Group[]; posts: Post[]; betaOn: boolean;
   onToggleBeta: (on: boolean) => void; onSaveOrg: (name: string, mail: string) => void; onGo: (view: View) => void;
   profile?: Profile | null; onAccountDeleted?: () => void; onViewCalendar?: (ch: Channel) => void;
+  initialSection?: SettingsSection; onSectionChange?: (section: SettingsSection) => void;
 }) {
   const settingsQueryClient = useQueryClient();
   const [deleteStep, setDeleteStep] = useState(0);
@@ -3940,7 +4301,15 @@ function SettingsFullView({ orgName, email, channels, groups, posts, betaOn, onT
     },
     onSuccess: () => { void settingsQueryClient.invalidateQueries({ queryKey: ["dashboard"] }); setConfirmDeleteGroupId(null); setNewGroupName(""); },
   });
-  const [section, setSection] = useState<SettingsSection>("profile");
+  const [section, setSectionState] = useState<SettingsSection>(initialSection ?? "profile");
+  // The section also lives in the URL (see the hash-routing block).
+  useEffect(() => {
+    if (initialSection) setSectionState(initialSection);
+  }, [initialSection]);
+  const setSection = (s: SettingsSection) => {
+    setSectionState(s);
+    onSectionChange?.(s);
+  };
   const [nameDraft, setNameDraft] = useState(profile?.displayName || orgName);
   const [backupEmail, setBackupEmail] = useState("");
   const [twoFactor, setTwoFactor] = useState(false);
@@ -4297,11 +4666,129 @@ function HelpWidget({ onGo }: { onGo: (view: View) => void }) {
   );
 }
 
+/* ---------- hash routing ----------
+   Every page and sub-view has its own URL under the hash (e.g.
+   #/calendar?mode=week&channel=3, #/settings/team, #/channels/2?tab=general),
+   so a refresh, a shared/deep link, and browser Back/Forward all land on
+   the page the user was actually on. Hash routing needs no server rewrite,
+   which keeps it working on the static/Vercel SPA host. */
+
+type CreateTab = "ideas" | "templates" | "feeds";
+type CommunityTab = "comments" | "mentions";
+type ListTab = "queue" | "drafts" | "scheduled" | "approvals" | "sent";
+type ChannelSettingsRoute = { id: number; tab: "schedule" | "general" };
+
+type RouteState = {
+  view: View;
+  publicPage: "landing" | "signin" | "privacy";
+  calView: "week" | "month";
+  channelId: number | null;
+  listTab: ListTab;
+  createTab: CreateTab;
+  communityTab: CommunityTab;
+  settingsSection: SettingsSection;
+  channelSettings: ChannelSettingsRoute | null;
+  insightsChannelId: number | null;
+};
+
+const ROUTE_VIEW_SEGMENTS: readonly string[] = [
+  "home", "create", "queue", "calendar", "channels", "library", "published",
+  "community", "insights", "settings", "profile", "help", "api", "apps",
+  "beta", "refer",
+];
+const ROUTE_SETTINGS_SECTIONS: readonly string[] = [
+  "profile", "preferences", "notifications", "org-general", "org-channels",
+  "team", "tags", "channel-groups", "saved-replies", "api", "apps", "beta",
+  "refer", "integrations",
+];
+
+/** Parse the current location hash. Returns null for hashes that are not
+ * routes at all (e.g. the Google sign-in fragment `#access_token=…`). */
+function parseHashRoute(): { app?: Partial<RouteState>; pub?: "landing" | "signin" | "privacy" } | null {
+  if (typeof window === "undefined") return null;
+  const hash = window.location.hash;
+  if (!hash.startsWith("#/")) return null;
+  const body = hash.slice(2);
+  const qIndex = body.indexOf("?");
+  const pathPart = qIndex >= 0 ? body.slice(0, qIndex) : body;
+  const queryPart = qIndex >= 0 ? body.slice(qIndex + 1) : "";
+  const segs = pathPart.split("/").filter((s) => s.length > 0);
+  const q = new URLSearchParams(queryPart);
+  const first = segs[0] ?? "";
+  if (first === "") return { pub: "landing" };
+  if (first === "signin") return { pub: "signin" };
+  if (first === "privacy") return { pub: "privacy" };
+  if (!ROUTE_VIEW_SEGMENTS.includes(first)) return null;
+  const view = first as View;
+  const app: Partial<RouteState> = { view };
+  if (view === "calendar") {
+    app.calView = q.get("mode") === "week" ? "week" : "month";
+    const ch = Number(q.get("channel"));
+    app.channelId = Number.isFinite(ch) && ch > 0 ? ch : null;
+  }
+  if (view === "published") {
+    const t = q.get("tab");
+    if (t === "queue" || t === "drafts" || t === "scheduled" || t === "approvals" || t === "sent") app.listTab = t;
+  }
+  if (view === "create") {
+    const t = q.get("tab");
+    if (t === "ideas" || t === "templates" || t === "feeds") app.createTab = t;
+  }
+  if (view === "community") {
+    app.communityTab = q.get("tab") === "mentions" ? "mentions" : "comments";
+  }
+  if (view === "insights") {
+    const ch = Number(q.get("channel"));
+    app.insightsChannelId = Number.isFinite(ch) && ch > 0 ? ch : null;
+  }
+  if (view === "settings") {
+    const s = segs[1];
+    if (s && ROUTE_SETTINGS_SECTIONS.includes(s)) app.settingsSection = s as SettingsSection;
+  }
+  if (view === "channels") {
+    const id = Number(segs[1]);
+    app.channelSettings =
+      Number.isFinite(id) && id > 0
+        ? { id, tab: q.get("tab") === "general" ? "general" : "schedule" }
+        : null;
+  }
+  return { app };
+}
+
+/** The canonical hash for a route state. Default sub-views are left out of
+ * the URL so common pages keep short addresses (#/create, #/settings). */
+function buildRouteHash(s: RouteState, authed: boolean): string {
+  if (!authed) {
+    if (s.publicPage === "signin") return "#/signin";
+    if (s.publicPage === "privacy") return "#/privacy";
+    return "#/";
+  }
+  const q = new URLSearchParams();
+  let path: string = s.view;
+  if (s.view === "calendar") {
+    q.set("mode", s.calView);
+    if (s.channelId != null) q.set("channel", String(s.channelId));
+  }
+  if (s.view === "published" && s.listTab !== "sent") q.set("tab", s.listTab);
+  if (s.view === "create" && s.createTab !== "ideas") q.set("tab", s.createTab);
+  if (s.view === "community" && s.communityTab !== "comments") q.set("tab", s.communityTab);
+  if (s.view === "insights" && s.insightsChannelId != null) q.set("channel", String(s.insightsChannelId));
+  if (s.view === "settings" && s.settingsSection !== "profile") path = `settings/${s.settingsSection}`;
+  if (s.view === "channels" && s.channelSettings) {
+    path = `channels/${s.channelSettings.id}`;
+    if (s.channelSettings.tab !== "schedule") q.set("tab", s.channelSettings.tab);
+  }
+  const qs = q.toString();
+  return `#/${path}${qs ? `?${qs}` : ""}`;
+}
+
 /* ---------- main app ---------- */
 
 export function App() {
   const queryClient = useQueryClient();
-  const [view, setView] = useState<View>("home");
+  // The first page shown is the one named in the URL hash (a refresh or a
+  // deep link), falling back to Home when the URL names no page.
+  const [view, setView] = useState<View>(() => parseHashRoute()?.app?.view ?? "home");
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem("postboard-sidebar-collapsed") === "1";
@@ -4348,21 +4835,16 @@ export function App() {
     }
   });
   const [sessionToken, setSessionToken] = useState<string | null>(() => readSessionToken());
-  const [route, setRoute] = useState<"app" | "privacy">(() => (window.location.pathname === "/privacy" ? "privacy" : "app"));
-  useEffect(() => {
-    const onPop = () => setRoute(window.location.pathname === "/privacy" ? "privacy" : "app");
-    window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
-  }, []);
-  const goRoute = (r: "app" | "privacy") => {
-    setRoute(r);
-    try {
-      window.history.pushState(null, "", r === "privacy" ? "/privacy" : "/");
-    } catch {
-      // history unavailable — the route state still changes
-    }
-    window.scrollTo({ top: 0 });
-  };
+  const [publicPage, setPublicPage] = useState<"landing" | "signin" | "privacy">(() => {
+    if (typeof window === "undefined") return "landing";
+    // Returning from Google's redirect sign-in: the access token (or an
+    // error) is in the URL fragment — open on the sign-in page, which
+    // reads the fragment and finishes the sign-in.
+    if (window.location.hash.includes("access_token=") || window.location.hash.startsWith("#error=")) return "signin";
+    const route = parseHashRoute();
+    if (route?.pub) return route.pub;
+    return window.location.pathname.endsWith("/privacy") ? "privacy" : "landing";
+  });
   const [profileOverride, setProfileOverride] = useState<Profile | null>(null);
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   useEffect(() => {
@@ -4412,8 +4894,11 @@ export function App() {
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [mobileMenuOpen]);
-  const [channelFilter, setChannelFilter] = useState<number | null>(null);
-  const [filterChannelIds, setFilterChannelIds] = useState<number[] | null>(null);
+  const [channelFilter, setChannelFilter] = useState<number | null>(() => parseHashRoute()?.app?.channelId ?? null);
+  const [filterChannelIds, setFilterChannelIds] = useState<number[] | null>(() => {
+    const id = parseHashRoute()?.app?.channelId;
+    return id != null ? [id] : null;
+  });
   const [weekOffset, setWeekOffset] = useState(0);
   const [postFilter, setPostFilter] = useState("all");
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
@@ -4428,15 +4913,22 @@ export function App() {
   const [expanded, setExpanded] = useState(false);
   const { open: templatesOpen, setOpen: setTemplatesOpen, toggle: toggleTemplates, ref: templatesRef } =
     useDropdown<HTMLSpanElement>();
-  const [listTab, setListTab] = useState<"queue" | "drafts" | "scheduled" | "approvals" | "sent">("sent");
+  const [listTab, setListTab] = useState<ListTab>(() => parseHashRoute()?.app?.listTab ?? "sent");
   const [calView, setCalView] = useState<"week" | "month">(() => {
+    // A mode named in the URL wins; then a saved choice; Month otherwise.
+    const fromRoute = parseHashRoute()?.app?.calView;
+    if (fromRoute) return fromRoute;
     try {
-      // Month is the default on first open; a saved choice wins afterwards.
       return window.localStorage.getItem("postboard-cal-view") === "week" ? "week" : "month";
     } catch {
       return "month";
     }
   });
+  // Sub-view state that also lives in the URL (see the hash-routing block).
+  const [communityTab, setCommunityTab] = useState<CommunityTab>(() => parseHashRoute()?.app?.communityTab ?? "comments");
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>(() => parseHashRoute()?.app?.settingsSection ?? "profile");
+  const [channelSettingsRoute, setChannelSettingsRoute] = useState<ChannelSettingsRoute | null>(() => parseHashRoute()?.app?.channelSettings ?? null);
+  const [insightsChannelId, setInsightsChannelId] = useState<number | null>(() => parseHashRoute()?.app?.insightsChannelId ?? null);
   useEffect(() => {
     try {
       window.localStorage.setItem("postboard-cal-view", calView);
@@ -4527,7 +5019,7 @@ export function App() {
   const [newHashtag, setNewHashtag] = useState("");
   const [goalsOpen, setGoalsOpen] = useState(false);
   const [goalDrafts, setGoalDrafts] = useState<Record<number, string>>({});
-  const [createTabSeed, setCreateTabSeed] = useState<"ideas" | "templates" | "feeds">("ideas");
+  const [createTabSeed, setCreateTabSeed] = useState<CreateTab>(() => parseHashRoute()?.app?.createTab ?? "ideas");
   const [showAllSlots, setShowAllSlots] = useState(false);
   const [homeShowAll, setHomeShowAll] = useState(false);
   const [formError, setFormError] = useState("");
@@ -4548,7 +5040,9 @@ export function App() {
     if (!code && !oauthError && !connectedPlatform && !connectError) return;
     oauthHandled.current = true;
     try {
-      window.history.replaceState({}, "", window.location.pathname);
+      // Drop the OAuth query params but keep the route hash, so the page
+      // the user was on survives the round trip (and a later refresh).
+      window.history.replaceState({}, "", window.location.pathname + window.location.hash);
     } catch { /* address bar cleanup is best-effort */ }
     if (connectError) {
       setOauthNotice({ kind: "error", text: connectError });
@@ -5334,6 +5828,14 @@ export function App() {
     setSessionToken(null);
     setProfileOverride(null);
     setView("home");
+    setChannelSettingsRoute(null);
+    setInsightsChannelId(null);
+    setPublicPage("landing");
+    try {
+      window.history.pushState(null, "", "#/");
+    } catch {
+      // history unavailable — the landing page still shows
+    }
     queryClient.removeQueries({ queryKey: ["dashboard"] });
   };
 
@@ -5342,25 +5844,115 @@ export function App() {
     setView(v);
   };
 
-  if (route === "privacy") {
-    return (
-      <PrivacyPage
-        onLogin={() => goRoute("app")}
-        onGetStarted={() => goRoute("app")}
-        onGoSection={() => goRoute("app")}
-      />
-    );
-  }
+  // Public pages live at #/, #/signin and #/privacy; the route-sync effect
+  // below writes those hashes, so navigating is just a state change.
+  const goPublic = (page: "landing" | "signin" | "privacy") => {
+    setPublicPage(page);
+    window.scrollTo({ top: 0 });
+  };
+
+  /* Route <-> URL sync. State -> URL: every navigation (view or sub-view)
+     updates the hash, pushing a history entry so Back/Forward step through
+     pages; the very first write and writes that follow a URL-driven change
+     replace instead, so they don't add entries of their own.
+     URL -> state: Back/Forward, manual hash edits and deep links apply the
+     route the hash names. */
+  const routeWriteModeRef = useRef<"replace" | "push">("replace");
+  const routeState: RouteState = {
+    view,
+    publicPage,
+    calView,
+    channelId: channelFilter,
+    listTab,
+    createTab: createTabSeed,
+    communityTab,
+    settingsSection,
+    channelSettings: channelSettingsRoute,
+    insightsChannelId,
+  };
+  useEffect(() => {
+    const authed = !!sessionToken;
+    // Signed out, an app deep link (#/settings/team) is left untouched so
+    // signing in can land on it; only public pages own the URL then.
+    if (!authed && parseHashRoute()?.app) return;
+    const want = buildRouteHash(routeState, authed);
+    if (window.location.hash !== want) {
+      try {
+        if (routeWriteModeRef.current === "replace") window.history.replaceState(null, "", want);
+        else window.history.pushState(null, "", want);
+      } catch {
+        // history unavailable in this shell — the page state still changes
+      }
+    }
+    routeWriteModeRef.current = "push";
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, publicPage, calView, channelFilter, listTab, createTabSeed, communityTab, settingsSection, channelSettingsRoute, insightsChannelId, sessionToken]);
+
+  useEffect(() => {
+    const applyRouteFromUrl = () => {
+      const parsed = parseHashRoute();
+      if (!parsed) return;
+      routeWriteModeRef.current = "replace";
+      if (parsed.pub) setPublicPage(parsed.pub);
+      const a = parsed.app;
+      if (!a) return;
+      if (a.view) setView(a.view);
+      if (a.calView) setCalView(a.calView);
+      if (a.channelId !== undefined) {
+        setChannelFilter(a.channelId);
+        setFilterChannelIds(a.channelId != null ? [a.channelId] : null);
+      }
+      if (a.listTab) setListTab(a.listTab);
+      if (a.createTab) setCreateTabSeed(a.createTab);
+      if (a.communityTab) setCommunityTab(a.communityTab);
+      if (a.settingsSection) setSettingsSection(a.settingsSection);
+      if (a.channelSettings !== undefined) setChannelSettingsRoute(a.channelSettings);
+      if (a.insightsChannelId !== undefined) setInsightsChannelId(a.insightsChannelId);
+    };
+    window.addEventListener("hashchange", applyRouteFromUrl);
+    window.addEventListener("popstate", applyRouteFromUrl);
+    return () => {
+      window.removeEventListener("hashchange", applyRouteFromUrl);
+      window.removeEventListener("popstate", applyRouteFromUrl);
+    };
+  }, []);
+
+  const goLandingSection = (id: string) => {
+    goPublic("landing");
+    window.setTimeout(() => {
+      document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 80);
+  };
 
   if (!sessionToken || data?.needsAuth) {
+    if (publicPage === "privacy") {
+      return (
+        <PrivacyPage
+          onLogin={() => goPublic("signin")}
+          onGetStarted={() => goPublic("signin")}
+          onGoSection={goLandingSection}
+        />
+      );
+    }
+    if (publicPage === "signin") {
+      return (
+        <SignInPage
+          onBack={() => goPublic("landing")}
+          onPrivacy={() => goPublic("privacy")}
+          onSignedIn={(tok, prof) => {
+            setSessionToken(tok);
+            setProfileOverride(prof);
+            setPublicPage("landing");
+            void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+          }}
+        />
+      );
+    }
     return (
-      <LoginScreen
-        onPrivacy={() => goRoute("privacy")}
-        onSignedIn={(tok, prof) => {
-          setSessionToken(tok);
-          setProfileOverride(prof);
-          void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
-        }}
+      <LandingPage
+        onLogin={() => goPublic("signin")}
+        onGetStarted={() => goPublic("signin")}
+        onPrivacy={() => goPublic("privacy")}
       />
     );
   }
@@ -6691,15 +7283,15 @@ export function App() {
             )
           ) : view === "create" ? (
             <CreateView
-              key={createTabSeed}
               initialTab={createTabSeed}
+              onTabChange={setCreateTabSeed}
               onUseTemplate={(text) => { resetComposer(); setContent(text); setComposerOpen(true); }}
               onNewPost={openComposer}
             />
           ) : view === "community" ? (
-            <CommunityView posts={posts} channels={channels} focusChannelId={channelFilter} onRefresh={invalidate} onGoChannels={() => setView("channels")} />
+            <CommunityView posts={posts} channels={channels} focusChannelId={channelFilter} onRefresh={invalidate} onGoChannels={() => setView("channels")} initialTab={communityTab} onTabChange={setCommunityTab} />
           ) : view === "insights" ? (
-            <InsightsFull posts={posts} channels={channels} stats={stats} focusChannelId={channelFilter} />
+            <InsightsFull posts={posts} channels={channels} stats={stats} focusChannelId={channelFilter} initialDetailId={insightsChannelId} onDetailChange={setInsightsChannelId} />
           ) : false ? (
             <section aria-label="Insights">
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
@@ -6757,6 +7349,8 @@ export function App() {
               invalidate={invalidate}
               onConnectChannel={(ch) => openConnect(ch ? ch.platform : null, ch?.id ?? null)}
               onViewCalendar={openChannelCalendar}
+              routeSettings={channelSettingsRoute}
+              onRouteSettingsChange={setChannelSettingsRoute}
             />
           ) : view === "profile" ? (
             profile ? (
@@ -6797,6 +7391,8 @@ export function App() {
                 }
               }}
               onGo={goOrgView}
+              initialSection={settingsSection}
+              onSectionChange={setSettingsSection}
             />
           ) : view === "help" ? (
             <HelpView onGo={goOrgView} />
@@ -9484,6 +10080,7 @@ function ChannelSettings({
   onBack,
   initialTab,
   onConnectChannel,
+  onTabChange,
 }: {
   channel: Channel;
   groups: Group[];
@@ -9491,9 +10088,18 @@ function ChannelSettings({
   onBack: () => void;
   initialTab: "schedule" | "general";
   onConnectChannel?: (ch: Channel) => void;
+  onTabChange?: (tab: "schedule" | "general") => void;
 }) {
   const queryClient = useQueryClient();
-  const [tab, setTab] = useState<"schedule" | "general">(initialTab);
+  const [tab, setTabState] = useState<"schedule" | "general">(initialTab);
+  // The tab also lives in the URL (see the hash-routing block).
+  useEffect(() => {
+    setTabState(initialTab);
+  }, [initialTab]);
+  const setTab = (t: "schedule" | "general") => {
+    setTabState(t);
+    onTabChange?.(t);
+  };
   const [schedule, setSchedule] = useState<Schedule>(channel.schedule);
   const [goalEditing, setGoalEditing] = useState(false);
   const [goalValue, setGoalValue] = useState(
@@ -10207,12 +10813,16 @@ function ChannelsView({
   invalidate,
   onConnectChannel,
   onViewCalendar,
+  routeSettings,
+  onRouteSettingsChange,
 }: {
   channels: Channel[];
   groups: Group[];
   invalidate: () => void;
   onConnectChannel?: (ch?: Channel) => void;
   onViewCalendar?: (ch: Channel) => void;
+  routeSettings?: ChannelSettingsRoute | null;
+  onRouteSettingsChange?: (next: ChannelSettingsRoute | null) => void;
 }) {
   const queryClient = useQueryClient();
   const [platform, setPlatform] = useState<Platform>("youtube");
@@ -10228,8 +10838,21 @@ function ChannelsView({
   const [groupRenameError, setGroupRenameError] = useState("");
   const [confirmDeleteGroupId, setConfirmDeleteGroupId] = useState<number | null>(null);
   const [confirmRemoveId, setConfirmRemoveId] = useState<number | null>(null);
-  const [settingsId, setSettingsId] = useState<number | null>(null);
-  const [settingsTab, setSettingsTab] = useState<"schedule" | "general">("schedule");
+  const [settingsId, setSettingsIdState] = useState<number | null>(routeSettings?.id ?? null);
+  const [settingsTab, setSettingsTabState] = useState<"schedule" | "general">(routeSettings?.tab ?? "schedule");
+  // Which channel's settings are open (and which tab) also lives in the URL.
+  useEffect(() => {
+    setSettingsIdState(routeSettings?.id ?? null);
+    setSettingsTabState(routeSettings?.tab ?? "schedule");
+  }, [routeSettings]);
+  const setSettingsId = (id: number | null) => {
+    setSettingsIdState(id);
+    onRouteSettingsChange?.(id != null ? { id, tab: settingsTab } : null);
+  };
+  const setSettingsTab = (tab: "schedule" | "general") => {
+    setSettingsTabState(tab);
+    if (settingsId != null) onRouteSettingsChange?.({ id: settingsId, tab });
+  };
 
   const refresh = () => {
     invalidate();
@@ -10293,6 +10916,7 @@ function ChannelsView({
         groups={groups}
         invalidate={invalidate}
         initialTab={settingsTab}
+        onTabChange={setSettingsTab}
         onBack={() => setSettingsId(null)}
         onConnectChannel={openForChannel}
       />
@@ -10316,8 +10940,9 @@ function ChannelsView({
   ];
 
   const openSettings = (ch: Channel, tab: "schedule" | "general") => {
-    setSettingsTab(tab);
-    setSettingsId(ch.id);
+    setSettingsTabState(tab);
+    setSettingsIdState(ch.id);
+    onRouteSettingsChange?.({ id: ch.id, tab });
   };
 
   return (
