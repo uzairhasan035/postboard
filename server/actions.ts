@@ -5,7 +5,8 @@
 // Google, per-account data scoping, the owner's legacy-data claim, Next
 // Available posting slots, honest Connected state). The differences are
 // only where the Muse runtime itself provided something:
-//   - database: Neon Postgres (DATABASE_URL) instead of the Muse database
+//   - database: Firebase Firestore (FIREBASE_* env vars) instead of the
+//     Muse database
 //   - media: Vercel Blob instead of Muse blob storage
 //   - Google client ID: GOOGLE_CLIENT_ID env var, or the value saved from
 //     the login screen exactly as in the original
@@ -13,7 +14,6 @@
 //     notes on those actions — no Muse agent exists here, and the code
 //     says so instead of pretending.
 import { put as blobPut } from "@vercel/blob";
-import { and, asc, desc, eq, inArray, isNull } from "drizzle-orm";
 import { z } from "zod";
 import type {
   Channel as ChannelOut,
@@ -25,14 +25,36 @@ import type {
   PostTarget as TargetOut,
   Profile,
 } from "../client/src/lib/actionTypes";
-import { getDb, type Db } from "./db";
+import {
+  Timestamp,
+  getDb,
+  getDocById,
+  nextId,
+  toDate,
+  toIso,
+  toIsoRequired,
+  type Db,
+} from "./db";
 import { getGoogleClientId } from "./env";
 import { dispatchPublish, publishDuePosts, settlePost } from "./publish";
-import * as schema from "./schema";
+import {
+  COLLECTIONS,
+  PLATFORMS,
+  POST_STATUSES,
+  TARGET_STATUSES,
+  type ChannelDoc,
+  type GroupDoc,
+  type LibraryItemDoc,
+  type PostDoc,
+  type PostTargetDoc,
+  type UserDoc,
+} from "./schema";
 
-const platformEnum = z.enum(schema.PLATFORMS);
-const postStatusEnum = z.enum(schema.POST_STATUSES);
-const targetStatusEnum = z.enum(schema.TARGET_STATUSES);
+const platformEnum = z.enum(PLATFORMS);
+const postStatusEnum = z.enum(POST_STATUSES);
+const targetStatusEnum = z.enum(TARGET_STATUSES);
+void postStatusEnum;
+void targetStatusEnum;
 
 const scheduleDay = z.object({
   day: z.number().int().min(0).max(6),
@@ -82,15 +104,8 @@ function parseSchedule(json: string): Schedule {
   }
 }
 
-type GroupRow = typeof schema.groups.$inferSelect;
-type ChannelRow = typeof schema.channels.$inferSelect;
-type PostRow = typeof schema.posts.$inferSelect;
-type TargetRow = typeof schema.postTargets.$inferSelect;
-type LibraryRow = typeof schema.libraryItems.$inferSelect;
-type UserRow = typeof schema.users.$inferSelect;
-
-function serGroup(r: GroupRow): GroupOut {
-  return { id: r.id, name: r.name, createdAt: r.createdAt.toISOString() };
+function serGroup(r: GroupDoc): GroupOut {
+  return { id: r.id, name: r.name, createdAt: toIsoRequired(r.createdAt) };
 }
 
 /**
@@ -105,7 +120,7 @@ function blobUrl(key: string | null): string | null {
   return null;
 }
 
-function serChannel(r: ChannelRow): ChannelOut {
+function serChannel(r: ChannelDoc): ChannelOut {
   return {
     id: r.id,
     platform: r.platform,
@@ -116,11 +131,11 @@ function serChannel(r: ChannelRow): ChannelOut {
     connected: r.connected === 1,
     connectionNote: r.connectionNote ?? null,
     schedule: parseSchedule(r.scheduleJson ?? ""),
-    createdAt: r.createdAt.toISOString(),
+    createdAt: toIsoRequired(r.createdAt),
   };
 }
 
-function serTarget(r: TargetRow): TargetOut {
+function serTarget(r: PostTargetDoc): TargetOut {
   return {
     id: r.id,
     channelId: r.channelId,
@@ -131,11 +146,11 @@ function serTarget(r: TargetRow): TargetOut {
     views: r.views,
     note: r.note,
     error: r.error,
-    publishedAt: r.publishedAt ? r.publishedAt.toISOString() : null,
+    publishedAt: toIso(r.publishedAt),
   };
 }
 
-function serPost(r: PostRow, targets: TargetRow[]): PostOut {
+function serPost(r: PostDoc, targets: PostTargetDoc[]): PostOut {
   return {
     id: r.id,
     title: r.title,
@@ -149,15 +164,15 @@ function serPost(r: PostRow, targets: TargetRow[]): PostOut {
     firstComment: r.firstComment,
     libraryItemId: r.libraryItemId,
     status: r.status,
-    scheduledAt: r.scheduledAt ? r.scheduledAt.toISOString() : null,
-    publishedAt: r.publishedAt ? r.publishedAt.toISOString() : null,
-    createdAt: r.createdAt.toISOString(),
-    updatedAt: r.updatedAt.toISOString(),
+    scheduledAt: toIso(r.scheduledAt),
+    publishedAt: toIso(r.publishedAt),
+    createdAt: toIsoRequired(r.createdAt),
+    updatedAt: toIsoRequired(r.updatedAt),
     targets: targets.map(serTarget),
   };
 }
 
-function serLibrary(r: LibraryRow): LibraryOut {
+function serLibrary(r: LibraryItemDoc): LibraryOut {
   return {
     id: r.id,
     title: r.title,
@@ -168,36 +183,78 @@ function serLibrary(r: LibraryRow): LibraryOut {
     mediaName: r.mediaName,
     source: r.source,
     durationLabel: r.durationLabel,
-    createdAt: r.createdAt.toISOString(),
+    createdAt: toIsoRequired(r.createdAt),
   };
 }
 
+async function targetsForPosts(
+  db: Db,
+  postIds: number[],
+): Promise<PostTargetDoc[]> {
+  const out: PostTargetDoc[] = [];
+  // Firestore "in" queries accept at most 30 values — chunk the lookups.
+  for (let i = 0; i < postIds.length; i += 30) {
+    const chunk = postIds.slice(i, i + 30);
+    const snap = await db
+      .collection(COLLECTIONS.postTargets)
+      .where("postId", "in", chunk)
+      .get();
+    for (const d of snap.docs) out.push(d.data() as PostTargetDoc);
+  }
+  return out.sort((a, b) => a.id - b.id);
+}
+
+async function targetsOfPost(db: Db, postId: number): Promise<PostTargetDoc[]> {
+  const snap = await db
+    .collection(COLLECTIONS.postTargets)
+    .where("postId", "==", postId)
+    .get();
+  return snap.docs
+    .map((d) => d.data() as PostTargetDoc)
+    .sort((a, b) => a.id - b.id);
+}
+
 async function loadPosts(db: Db, userId: number): Promise<PostOut[]> {
-  const rows = await db
-    .select()
-    .from(schema.posts)
-    .where(eq(schema.posts.userId, userId))
-    .orderBy(desc(schema.posts.id))
-    .limit(200);
+  const snap = await db
+    .collection(COLLECTIONS.posts)
+    .where("userId", "==", userId)
+    .get();
+  const rows = snap.docs
+    .map((d) => d.data() as PostDoc)
+    .sort((a, b) => b.id - a.id)
+    .slice(0, 200);
   const allTargets = rows.length
-    ? await db
-        .select()
-        .from(schema.postTargets)
-        .where(
-          inArray(
-            schema.postTargets.postId,
-            rows.map((r) => r.id),
-          ),
-        )
-        .orderBy(asc(schema.postTargets.id))
+    ? await targetsForPosts(
+        db,
+        rows.map((r) => r.id),
+      )
     : [];
-  const byPost = new Map<number, TargetRow[]>();
+  const byPost = new Map<number, PostTargetDoc[]>();
   for (const t of allTargets) {
     const list = byPost.get(t.postId) ?? [];
     list.push(t);
     byPost.set(t.postId, list);
   }
   return rows.map((r) => serPost(r, byPost.get(r.id) ?? []));
+}
+
+/** Fetches channels by id (in the order asked for), optionally scoped to one owner. */
+async function channelsByIds(
+  db: Db,
+  channelIds: number[],
+  userId?: number,
+): Promise<ChannelDoc[]> {
+  const out: ChannelDoc[] = [];
+  const seen = new Set<number>();
+  for (const id of channelIds) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const row = await getDocById<ChannelDoc>(db, COLLECTIONS.channels, id);
+    if (!row) continue;
+    if (userId != null && row.userId !== userId) continue;
+    out.push(row);
+  }
+  return out;
 }
 
 /**
@@ -213,19 +270,29 @@ async function nextAvailableSlot(
   userId?: number,
 ): Promise<Date | null> {
   if (channelIds.length === 0) return null;
-  const channelRows = await db
-    .select()
-    .from(schema.channels)
-    .where(userId != null ? and(inArray(schema.channels.id, channelIds), eq(schema.channels.userId, userId)) : inArray(schema.channels.id, channelIds));
+  const channelRows = await channelsByIds(db, channelIds, userId);
   const schedules = channelRows.map((c) => parseSchedule(c.scheduleJson ?? ""));
-  const existing = await db
-    .select()
-    .from(schema.posts)
-    .where(userId != null ? and(inArray(schema.posts.status, ["queued", "scheduled"]), eq(schema.posts.userId, userId)) : inArray(schema.posts.status, ["queued", "scheduled"]));
+  let existing: PostDoc[];
+  if (userId != null) {
+    const snap = await db
+      .collection(COLLECTIONS.posts)
+      .where("userId", "==", userId)
+      .get();
+    existing = snap.docs
+      .map((d) => d.data() as PostDoc)
+      .filter((p) => p.status === "queued" || p.status === "scheduled");
+  } else {
+    const snap = await db
+      .collection(COLLECTIONS.posts)
+      .where("status", "in", ["queued", "scheduled"])
+      .get();
+    existing = snap.docs.map((d) => d.data() as PostDoc);
+  }
   const taken = new Set<number>();
   for (const p of existing) {
     if (excludePostId != null && p.id === excludePostId) continue;
-    if (p.scheduledAt) taken.add(Math.floor(p.scheduledAt.getTime() / 60000));
+    const at = toDate(p.scheduledAt);
+    if (at) taken.add(Math.floor(at.getTime() / 60000));
   }
   const now = new Date();
   const pktParts = (d: Date) =>
@@ -283,7 +350,7 @@ function randomToken(): string {
   return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function serProfile(r: UserRow): Profile {
+function serProfile(r: UserDoc): Profile {
   return {
     id: r.id,
     email: r.email,
@@ -292,66 +359,80 @@ function serProfile(r: UserRow): Profile {
     avatarUrl: blobUrl(r.avatarBlobKey ?? null) ?? r.googleAvatarUrl ?? null,
     googleAvatarUrl: r.googleAvatarUrl ?? null,
     hasCustomAvatar: !!r.avatarBlobKey,
-    createdAt: r.createdAt.toISOString(),
-    lastLoginAt: r.lastLoginAt.toISOString(),
+    createdAt: toIsoRequired(r.createdAt),
+    lastLoginAt: toIsoRequired(r.lastLoginAt),
   };
 }
 
-async function resolveUser(db: Db, token: string | null | undefined): Promise<UserRow | null> {
+async function resolveUser(db: Db, token: string | null | undefined): Promise<UserDoc | null> {
   if (!token) return null;
   const hash = await sha256Hex(token);
-  const srows = await db.select().from(schema.sessions).where(eq(schema.sessions.tokenHash, hash)).limit(1);
-  const sess = srows[0];
+  const snap = await db
+    .collection(COLLECTIONS.sessions)
+    .where("tokenHash", "==", hash)
+    .limit(1)
+    .get();
+  const sess = snap.docs[0]?.data() as
+    | { id: number; userId: number; expiresAt: unknown }
+    | undefined;
   if (!sess) return null;
-  if (sess.expiresAt.getTime() <= Date.now()) {
-    await db.delete(schema.sessions).where(eq(schema.sessions.id, sess.id));
+  const expiresAt = toDate(sess.expiresAt);
+  if (!expiresAt || expiresAt.getTime() <= Date.now()) {
+    await db.collection(COLLECTIONS.sessions).doc(String(sess.id)).delete();
     return null;
   }
-  const urows = await db.select().from(schema.users).where(eq(schema.users.id, sess.userId)).limit(1);
-  return urows[0] ?? null;
+  return getDocById<UserDoc>(db, COLLECTIONS.users, sess.userId);
 }
 
-async function requireUser(db: Db, token: string | null | undefined): Promise<UserRow> {
+async function requireUser(db: Db, token: string | null | undefined): Promise<UserDoc> {
   const u = await resolveUser(db, token);
   if (!u) throw new Error("Please sign in with Google to continue.");
   return u;
 }
 
-/** Attach all pre-account (legacy, user_id NULL) data to the owner account. Only the owner email claims it. */
-async function claimLegacy(db: Db, user: UserRow): Promise<void> {
+/** Attach all pre-account (legacy, userId null) data to the owner account. Only the owner email claims it. */
+async function claimLegacy(db: Db, user: UserDoc): Promise<void> {
   if (user.email !== OWNER_EMAIL) return;
-  await db.update(schema.groups).set({ userId: user.id }).where(isNull(schema.groups.userId));
-  await db.update(schema.channels).set({ userId: user.id }).where(isNull(schema.channels.userId));
-  await db.update(schema.posts).set({ userId: user.id }).where(isNull(schema.posts.userId));
-  await db.update(schema.libraryItems).set({ userId: user.id }).where(isNull(schema.libraryItems.userId));
+  const collections = [
+    COLLECTIONS.groups,
+    COLLECTIONS.channels,
+    COLLECTIONS.posts,
+    COLLECTIONS.libraryItems,
+  ] as const;
+  for (const name of collections) {
+    const snap = await db.collection(name).where("userId", "==", null).get();
+    for (let i = 0; i < snap.docs.length; i += 400) {
+      const batch = db.batch();
+      for (const doc of snap.docs.slice(i, i + 400)) {
+        batch.update(doc.ref, { userId: user.id });
+      }
+      await batch.commit();
+    }
+  }
 }
 
-async function ownedChannel(db: Db, user: UserRow, id: number): Promise<ChannelRow> {
-  const rows = await db.select().from(schema.channels).where(eq(schema.channels.id, id)).limit(1);
-  const row = rows[0];
+async function ownedChannel(db: Db, user: UserDoc, id: number): Promise<ChannelDoc> {
+  const row = await getDocById<ChannelDoc>(db, COLLECTIONS.channels, id);
   if (!row || (row.userId != null && row.userId !== user.id)) throw new Error("That channel no longer exists.");
-  if (row.userId == null) { await claimLegacy(db, user); const r2 = await db.select().from(schema.channels).where(eq(schema.channels.id, id)).limit(1); if (!r2[0] || r2[0].userId !== user.id) throw new Error("That channel no longer exists."); return r2[0]; }
+  if (row.userId == null) { await claimLegacy(db, user); const r2 = await getDocById<ChannelDoc>(db, COLLECTIONS.channels, id); if (!r2 || r2.userId !== user.id) throw new Error("That channel no longer exists."); return r2; }
   return row;
 }
-async function ownedGroup(db: Db, user: UserRow, id: number): Promise<GroupRow> {
-  const rows = await db.select().from(schema.groups).where(eq(schema.groups.id, id)).limit(1);
-  const row = rows[0];
+async function ownedGroup(db: Db, user: UserDoc, id: number): Promise<GroupDoc> {
+  const row = await getDocById<GroupDoc>(db, COLLECTIONS.groups, id);
   if (!row || (row.userId != null && row.userId !== user.id)) throw new Error("That group no longer exists.");
-  if (row.userId == null) { await claimLegacy(db, user); const r2 = await db.select().from(schema.groups).where(eq(schema.groups.id, id)).limit(1); if (!r2[0] || r2[0].userId !== user.id) throw new Error("That group no longer exists."); return r2[0]; }
+  if (row.userId == null) { await claimLegacy(db, user); const r2 = await getDocById<GroupDoc>(db, COLLECTIONS.groups, id); if (!r2 || r2.userId !== user.id) throw new Error("That group no longer exists."); return r2; }
   return row;
 }
-async function ownedPost(db: Db, user: UserRow, id: number): Promise<PostRow> {
-  const rows = await db.select().from(schema.posts).where(eq(schema.posts.id, id)).limit(1);
-  const row = rows[0];
+async function ownedPost(db: Db, user: UserDoc, id: number): Promise<PostDoc> {
+  const row = await getDocById<PostDoc>(db, COLLECTIONS.posts, id);
   if (!row || (row.userId != null && row.userId !== user.id)) throw new Error("That post no longer exists.");
-  if (row.userId == null) { await claimLegacy(db, user); const r2 = await db.select().from(schema.posts).where(eq(schema.posts.id, id)).limit(1); if (!r2[0] || r2[0].userId !== user.id) throw new Error("That post no longer exists."); return r2[0]; }
+  if (row.userId == null) { await claimLegacy(db, user); const r2 = await getDocById<PostDoc>(db, COLLECTIONS.posts, id); if (!r2 || r2.userId !== user.id) throw new Error("That post no longer exists."); return r2; }
   return row;
 }
-async function ownedLibrary(db: Db, user: UserRow, id: number): Promise<LibraryRow> {
-  const rows = await db.select().from(schema.libraryItems).where(eq(schema.libraryItems.id, id)).limit(1);
-  const row = rows[0];
+async function ownedLibrary(db: Db, user: UserDoc, id: number): Promise<LibraryItemDoc> {
+  const row = await getDocById<LibraryItemDoc>(db, COLLECTIONS.libraryItems, id);
   if (!row || (row.userId != null && row.userId !== user.id)) throw new Error("That library item no longer exists.");
-  if (row.userId == null) { await claimLegacy(db, user); const r2 = await db.select().from(schema.libraryItems).where(eq(schema.libraryItems.id, id)).limit(1); if (!r2[0] || r2[0].userId !== user.id) throw new Error("That library item no longer exists."); return r2[0]; }
+  if (row.userId == null) { await claimLegacy(db, user); const r2 = await getDocById<LibraryItemDoc>(db, COLLECTIONS.libraryItems, id); if (!r2 || r2.userId !== user.id) throw new Error("That library item no longer exists."); return r2; }
   return row;
 }
 
@@ -379,19 +460,21 @@ export const Actions: Record<string, ActionDef> = {
   setGoogleClientId: defineAction({
     request: z.object({ ...authField, clientId: z.string().trim().min(10).max(200).regex(/^[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/, "That doesn't look like a Google OAuth client ID (it ends in .apps.googleusercontent.com).") }),
     handler: async (db, args): Promise<Ok> => {
-      const rows = await db.select().from(schema.settings).where(eq(schema.settings.key, "google_client_id")).limit(1);
-      const existing = rows[0]?.value?.trim();
+      const ref = db.collection(COLLECTIONS.settings).doc("google_client_id");
+      const snap = await ref.get();
+      const existing = snap.exists
+        ? String((snap.data() as { value?: unknown }).value ?? "").trim()
+        : "";
       // When GOOGLE_CLIENT_ID is set as an env var it always wins, so a
       // saved value can only be changed by a signed-in user — same rule as
       // the original's "already set" case.
       if (existing || process.env.GOOGLE_CLIENT_ID || process.env.VITE_GOOGLE_CLIENT_ID) {
         await requireUser(db, args.sessionToken);
       }
-      if (rows[0]) {
-        await db.update(schema.settings).set({ value: args.clientId }).where(eq(schema.settings.key, "google_client_id"));
-      } else {
-        await db.insert(schema.settings).values({ key: "google_client_id", value: args.clientId });
-      }
+      await ref.set(
+        { key: "google_client_id", value: args.clientId },
+        { merge: true },
+      );
       return okResponse;
     },
   }),
@@ -424,35 +507,53 @@ export const Actions: Record<string, ActionDef> = {
       const googleName = typeof claims.name === "string" && claims.name ? claims.name : email.split("@")[0] || email;
       const avatarUrl = typeof claims.picture === "string" ? claims.picture : "";
       const now = new Date();
-      const existing = await db.select().from(schema.users).where(eq(schema.users.email, email)).limit(1);
-      let user = existing[0];
+      const existingSnap = await db
+        .collection(COLLECTIONS.users)
+        .where("email", "==", email)
+        .limit(1)
+        .get();
+      let user = existingSnap.docs[0]?.data() as UserDoc | undefined;
       if (!user) {
-        const rows = await db.insert(schema.users).values({
+        const id = await nextId(db, COLLECTIONS.users);
+        user = {
+          id,
           email,
           googleName,
           displayName: googleName,
           googleAvatarUrl: avatarUrl ? avatarUrl : null,
-          lastLoginAt: now,
-        }).returning();
-        user = rows[0];
-        if (!user) throw new Error("Could not create your account.");
+          avatarBlobKey: null,
+          createdAt: Timestamp.fromDate(now),
+          lastLoginAt: Timestamp.fromDate(now),
+        };
+        await db.collection(COLLECTIONS.users).doc(String(id)).set(user);
       } else {
-        await db.update(schema.users).set({
+        const patch = {
           googleName,
           googleAvatarUrl: avatarUrl ? avatarUrl : user.googleAvatarUrl,
-          lastLoginAt: now,
-        }).where(eq(schema.users.id, user.id));
-        const r2 = await db.select().from(schema.users).where(eq(schema.users.id, user.id)).limit(1);
-        user = r2[0] ?? user;
+          lastLoginAt: Timestamp.fromDate(now),
+        };
+        await db
+          .collection(COLLECTIONS.users)
+          .doc(String(user.id))
+          .update(patch);
+        user = { ...user, ...patch };
       }
       await claimLegacy(db, user);
       const token = randomToken();
       const hash = await sha256Hex(token);
-      await db.insert(schema.sessions).values({
-        tokenHash: hash,
-        userId: user.id,
-        expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
-      });
+      const sessionId = await nextId(db, COLLECTIONS.sessions);
+      await db
+        .collection(COLLECTIONS.sessions)
+        .doc(String(sessionId))
+        .set({
+          id: sessionId,
+          tokenHash: hash,
+          userId: user.id,
+          createdAt: Timestamp.fromDate(now),
+          expiresAt: Timestamp.fromDate(
+            new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+          ),
+        });
       return { token, profile: serProfile(user) };
     },
   }),
@@ -472,7 +573,15 @@ export const Actions: Record<string, ActionDef> = {
     handler: async (db, args): Promise<Ok> => {
       if (args.sessionToken) {
         const hash = await sha256Hex(args.sessionToken);
-        await db.delete(schema.sessions).where(eq(schema.sessions.tokenHash, hash));
+        const snap = await db
+          .collection(COLLECTIONS.sessions)
+          .where("tokenHash", "==", hash)
+          .get();
+        for (let i = 0; i < snap.docs.length; i += 400) {
+          const batch = db.batch();
+          for (const doc of snap.docs.slice(i, i + 400)) batch.delete(doc.ref);
+          await batch.commit();
+        }
       }
       return okResponse;
     },
@@ -489,10 +598,13 @@ export const Actions: Record<string, ActionDef> = {
       if (args.displayName !== undefined) patch.displayName = args.displayName;
       if (args.avatarBlobKey !== undefined) patch.avatarBlobKey = args.avatarBlobKey;
       if (Object.keys(patch).length) {
-        await db.update(schema.users).set(patch).where(eq(schema.users.id, user.id));
+        await db
+          .collection(COLLECTIONS.users)
+          .doc(String(user.id))
+          .update(patch);
       }
-      const rows = await db.select().from(schema.users).where(eq(schema.users.id, user.id)).limit(1);
-      const updated = rows[0] ?? user;
+      const updated =
+        (await getDocById<UserDoc>(db, COLLECTIONS.users, user.id)) ?? user;
       return { profile: serProfile(updated) };
     },
   }),
@@ -513,22 +625,28 @@ export const Actions: Record<string, ActionDef> = {
         };
       }
       await claimLegacy(db, user);
-      const groupRows = await db
-        .select()
-        .from(schema.groups)
-        .where(eq(schema.groups.userId, user.id))
-        .orderBy(asc(schema.groups.id));
-      const channelRows = await db
-        .select()
-        .from(schema.channels)
-        .where(eq(schema.channels.userId, user.id))
-        .orderBy(asc(schema.channels.id));
+      const groupSnap = await db
+        .collection(COLLECTIONS.groups)
+        .where("userId", "==", user.id)
+        .get();
+      const groupRows = groupSnap.docs
+        .map((d) => d.data() as GroupDoc)
+        .sort((a, b) => a.id - b.id);
+      const channelSnap = await db
+        .collection(COLLECTIONS.channels)
+        .where("userId", "==", user.id)
+        .get();
+      const channelRows = channelSnap.docs
+        .map((d) => d.data() as ChannelDoc)
+        .sort((a, b) => a.id - b.id);
       const posts = await loadPosts(db, user.id);
-      const libRows = await db
-        .select()
-        .from(schema.libraryItems)
-        .where(eq(schema.libraryItems.userId, user.id))
-        .orderBy(asc(schema.libraryItems.id));
+      const libSnap = await db
+        .collection(COLLECTIONS.libraryItems)
+        .where("userId", "==", user.id)
+        .get();
+      const libRows = libSnap.docs
+        .map((d) => d.data() as LibraryItemDoc)
+        .sort((a, b) => a.id - b.id);
       return {
         needsAuth: false,
         profile: serProfile(user),
@@ -555,12 +673,14 @@ export const Actions: Record<string, ActionDef> = {
     request: z.object({ ...authField, name: z.string().trim().min(1).max(120) }),
     handler: async (db, args): Promise<{ group: GroupOut }> => {
       const user = await requireUser(db, args.sessionToken);
-      const rows = await db
-        .insert(schema.groups)
-        .values({ name: args.name, userId: user.id })
-        .returning();
-      const row = rows[0];
-      if (!row) throw new Error("createGroup: insert returned no rows");
+      const id = await nextId(db, COLLECTIONS.groups);
+      const row: GroupDoc = {
+        id,
+        name: args.name,
+        userId: user.id,
+        createdAt: Timestamp.now(),
+      };
+      await db.collection(COLLECTIONS.groups).doc(String(id)).set(row);
       return { group: serGroup(row) };
     },
   }),
@@ -574,9 +694,9 @@ export const Actions: Record<string, ActionDef> = {
       const user = await requireUser(db, args.sessionToken);
       await ownedGroup(db, user, args.id);
       await db
-        .update(schema.groups)
-        .set({ name: args.name })
-        .where(eq(schema.groups.id, args.id));
+        .collection(COLLECTIONS.groups)
+        .doc(String(args.id))
+        .update({ name: args.name });
       return okResponse;
     },
   }),
@@ -586,11 +706,21 @@ export const Actions: Record<string, ActionDef> = {
     handler: async (db, args): Promise<Ok> => {
       const user = await requireUser(db, args.sessionToken);
       await ownedGroup(db, user, args.id);
-      await db
-        .update(schema.channels)
-        .set({ groupId: null })
-        .where(and(eq(schema.channels.groupId, args.id), eq(schema.channels.userId, user.id)));
-      await db.delete(schema.groups).where(eq(schema.groups.id, args.id));
+      const snap = await db
+        .collection(COLLECTIONS.channels)
+        .where("groupId", "==", args.id)
+        .get();
+      const mine = snap.docs.filter(
+        (d) => (d.data() as ChannelDoc).userId === user.id,
+      );
+      for (let i = 0; i < mine.length; i += 400) {
+        const batch = db.batch();
+        for (const doc of mine.slice(i, i + 400)) {
+          batch.update(doc.ref, { groupId: null });
+        }
+        await batch.commit();
+      }
+      await db.collection(COLLECTIONS.groups).doc(String(args.id)).delete();
       return okResponse;
     },
   }),
@@ -606,19 +736,21 @@ export const Actions: Record<string, ActionDef> = {
     handler: async (db, args): Promise<{ channel: ChannelOut }> => {
       const user = await requireUser(db, args.sessionToken);
       if (args.groupId != null) await ownedGroup(db, user, args.groupId);
-      const rows = await db
-        .insert(schema.channels)
-        .values({
-          platform: args.platform,
-          handle: args.handle,
-          displayName: args.displayName || args.handle,
-          groupId: args.groupId,
-          userId: user.id,
-          connected: args.connected ? 1 : 0,
-        })
-        .returning();
-      const row = rows[0];
-      if (!row) throw new Error("addChannel: insert returned no rows");
+      const id = await nextId(db, COLLECTIONS.channels);
+      const row: ChannelDoc = {
+        id,
+        platform: args.platform,
+        handle: args.handle,
+        displayName: args.displayName || args.handle,
+        groupId: args.groupId,
+        userId: user.id,
+        avatarBlobKey: null,
+        connected: args.connected ? 1 : 0,
+        connectionNote: null,
+        scheduleJson: "",
+        createdAt: Timestamp.now(),
+      };
+      await db.collection(COLLECTIONS.channels).doc(String(id)).set(row);
       return { channel: serChannel(row) };
     },
   }),
@@ -633,9 +765,9 @@ export const Actions: Record<string, ActionDef> = {
       await ownedChannel(db, user, args.id);
       if (args.groupId != null) await ownedGroup(db, user, args.groupId);
       await db
-        .update(schema.channels)
-        .set({ groupId: args.groupId })
-        .where(eq(schema.channels.id, args.id));
+        .collection(COLLECTIONS.channels)
+        .doc(String(args.id))
+        .update({ groupId: args.groupId });
       return okResponse;
     },
   }),
@@ -649,9 +781,9 @@ export const Actions: Record<string, ActionDef> = {
       const user = await requireUser(db, args.sessionToken);
       await ownedChannel(db, user, args.id);
       await db
-        .update(schema.channels)
-        .set({ avatarBlobKey: args.blobKey })
-        .where(eq(schema.channels.id, args.id));
+        .collection(COLLECTIONS.channels)
+        .doc(String(args.id))
+        .update({ avatarBlobKey: args.blobKey });
       return okResponse;
     },
   }),
@@ -667,9 +799,9 @@ export const Actions: Record<string, ActionDef> = {
         );
       }
       await db
-        .update(schema.channels)
-        .set({ connected: 0, connectionNote: null })
-        .where(eq(schema.channels.id, args.id));
+        .collection(COLLECTIONS.channels)
+        .doc(String(args.id))
+        .update({ connected: 0, connectionNote: null });
       return okResponse;
     },
   }),
@@ -686,13 +818,13 @@ export const Actions: Record<string, ActionDef> = {
       // the channel to Connected on a guess.
       void channel;
       await db
-        .update(schema.channels)
-        .set({
+        .collection(COLLECTIONS.channels)
+        .doc(String(args.id))
+        .update({
           connected: 0,
           connectionNote:
             "Connection checks run through your Muse agent in the Muse version of PostBoard. This standalone copy holds no platform logins, so it can't verify this account — it stays Not connected here.",
-        })
-        .where(eq(schema.channels.id, args.id));
+        });
       return okResponse;
     },
   }),
@@ -704,19 +836,19 @@ export const Actions: Record<string, ActionDef> = {
       note: z.string().trim().max(300).default(""),
     }),
     handler: async (db, args): Promise<Ok> => {
-      const rows = await db
-        .select()
-        .from(schema.channels)
-        .where(eq(schema.channels.id, args.channelId))
-        .limit(1);
-      if (!rows[0]) throw new Error("That channel no longer exists.");
+      const row = await getDocById<ChannelDoc>(
+        db,
+        COLLECTIONS.channels,
+        args.channelId,
+      );
+      if (!row) throw new Error("That channel no longer exists.");
       await db
-        .update(schema.channels)
-        .set({
+        .collection(COLLECTIONS.channels)
+        .doc(String(args.channelId))
+        .update({
           connected: args.connected ? 1 : 0,
           connectionNote: args.note ? args.note : null,
-        })
-        .where(eq(schema.channels.id, args.channelId));
+        });
       return okResponse;
     },
   }),
@@ -744,9 +876,9 @@ export const Actions: Record<string, ActionDef> = {
         days,
       };
       await db
-        .update(schema.channels)
-        .set({ scheduleJson: JSON.stringify(schedule) })
-        .where(eq(schema.channels.id, args.channelId));
+        .collection(COLLECTIONS.channels)
+        .doc(String(args.channelId))
+        .update({ scheduleJson: JSON.stringify(schedule) });
       return okResponse;
     },
   }),
@@ -761,12 +893,12 @@ export const Actions: Record<string, ActionDef> = {
       const user = await requireUser(db, args.sessionToken);
       await ownedChannel(db, user, args.id);
       await db
-        .update(schema.channels)
-        .set({
+        .collection(COLLECTIONS.channels)
+        .doc(String(args.id))
+        .update({
           handle: args.handle,
           displayName: args.displayName || args.handle,
-        })
-        .where(eq(schema.channels.id, args.id));
+        });
       return okResponse;
     },
   }),
@@ -776,9 +908,7 @@ export const Actions: Record<string, ActionDef> = {
     handler: async (db, args): Promise<Ok> => {
       const user = await requireUser(db, args.sessionToken);
       await ownedChannel(db, user, args.id);
-      await db
-        .delete(schema.channels)
-        .where(eq(schema.channels.id, args.id));
+      await db.collection(COLLECTIONS.channels).doc(String(args.id)).delete();
       return okResponse;
     },
   }),
@@ -816,20 +946,20 @@ export const Actions: Record<string, ActionDef> = {
     }),
     handler: async (db, args): Promise<{ item: LibraryOut }> => {
       const user = await requireUser(db, args.sessionToken);
-      const rows = await db
-        .insert(schema.libraryItems)
-        .values({
-          userId: user.id,
-          title: args.title,
-          mediaUrl: args.mediaUrl,
-          mediaBlobKey: args.mediaBlobKey,
-          mediaMime: args.mediaMime,
-          mediaName: args.mediaName,
-          source: args.source,
-        })
-        .returning();
-      const row = rows[0];
-      if (!row) throw new Error("addLibraryItem: insert returned no rows");
+      const id = await nextId(db, COLLECTIONS.libraryItems);
+      const row: LibraryItemDoc = {
+        id,
+        userId: user.id,
+        title: args.title,
+        mediaUrl: args.mediaUrl,
+        mediaBlobKey: args.mediaBlobKey,
+        mediaMime: args.mediaMime,
+        mediaName: args.mediaName,
+        source: args.source,
+        durationLabel: "",
+        createdAt: Timestamp.now(),
+      };
+      await db.collection(COLLECTIONS.libraryItems).doc(String(id)).set(row);
       return { item: serLibrary(row) };
     },
   }),
@@ -845,20 +975,19 @@ export const Actions: Record<string, ActionDef> = {
       const user = await requireUser(db, args.sessionToken);
       await ownedLibrary(db, user, args.id);
       await db
-        .update(schema.libraryItems)
-        .set({
+        .collection(COLLECTIONS.libraryItems)
+        .doc(String(args.id))
+        .update({
           mediaBlobKey: args.mediaBlobKey,
           mediaMime: args.mediaMime,
           mediaName: args.mediaName,
           mediaUrl: "",
-        })
-        .where(eq(schema.libraryItems.id, args.id));
-      const rows = await db
-        .select()
-        .from(schema.libraryItems)
-        .where(eq(schema.libraryItems.id, args.id))
-        .limit(1);
-      const row = rows[0];
+        });
+      const row = await getDocById<LibraryItemDoc>(
+        db,
+        COLLECTIONS.libraryItems,
+        args.id,
+      );
       if (!row) throw new Error("That library item no longer exists.");
       return { item: serLibrary(row) };
     },
@@ -870,8 +999,9 @@ export const Actions: Record<string, ActionDef> = {
       const user = await requireUser(db, args.sessionToken);
       await ownedLibrary(db, user, args.id);
       await db
-        .delete(schema.libraryItems)
-        .where(eq(schema.libraryItems.id, args.id));
+        .collection(COLLECTIONS.libraryItems)
+        .doc(String(args.id))
+        .delete();
       return okResponse;
     },
   }),
@@ -894,10 +1024,7 @@ export const Actions: Record<string, ActionDef> = {
     }),
     handler: async (db, args): Promise<{ id: number }> => {
       const user = await requireUser(db, args.sessionToken);
-      const channelRows = await db
-        .select()
-        .from(schema.channels)
-        .where(and(inArray(schema.channels.id, args.channelIds), eq(schema.channels.userId, user.id)));
+      const channelRows = await channelsByIds(db, args.channelIds, user.id);
       if (channelRows.length === 0) {
         throw new Error("Pick at least one channel that still exists.");
       }
@@ -920,40 +1047,53 @@ export const Actions: Record<string, ActionDef> = {
             : args.mode === "queue"
               ? "queued"
               : "draft";
-      const rows = await db
-        .insert(schema.posts)
-        .values({
-          userId: user.id,
-          title: args.title,
-          content: args.content,
-          hashtags: args.hashtags,
-          mediaUrl: args.mediaUrl,
-          mediaBlobKey: args.mediaBlobKey,
-          mediaMime: args.mediaMime,
-          mediaName: args.mediaName,
-          linkUrl: args.linkUrl,
-          firstComment: args.firstComment,
-          libraryItemId: args.libraryItemId,
-          status,
-          scheduledAt,
-        })
-        .returning({ id: schema.posts.id });
-      const inserted = rows[0];
-      if (!inserted) throw new Error("createPost: insert returned no rows");
+      const now = Timestamp.now();
+      const id = await nextId(db, COLLECTIONS.posts);
+      const post: PostDoc = {
+        id,
+        userId: user.id,
+        title: args.title,
+        content: args.content,
+        hashtags: args.hashtags,
+        mediaUrl: args.mediaUrl,
+        mediaBlobKey: args.mediaBlobKey,
+        mediaMime: args.mediaMime,
+        mediaName: args.mediaName,
+        linkUrl: args.linkUrl,
+        firstComment: args.firstComment,
+        libraryItemId: args.libraryItemId,
+        status,
+        scheduledAt: scheduledAt ? Timestamp.fromDate(scheduledAt) : null,
+        publishedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await db.collection(COLLECTIONS.posts).doc(String(id)).set(post);
       const targetStatus = args.mode === "now" ? "publishing" : "pending";
       for (const ch of channelRows) {
-        await db.insert(schema.postTargets).values({
-          postId: inserted.id,
+        const targetId = await nextId(db, COLLECTIONS.postTargets);
+        const target: PostTargetDoc = {
+          id: targetId,
+          postId: id,
           channelId: ch.id,
           platform: ch.platform,
           handle: ch.displayName || ch.handle,
           status: targetStatus,
-        });
+          externalUrl: null,
+          views: null,
+          note: null,
+          error: null,
+          publishedAt: null,
+        };
+        await db
+          .collection(COLLECTIONS.postTargets)
+          .doc(String(targetId))
+          .set(target);
       }
       if (args.mode === "now") {
-        await dispatchPublish(db, inserted.id);
+        await dispatchPublish(db, id);
       }
-      return { id: inserted.id };
+      return { id };
     },
   }),
 
@@ -990,20 +1130,18 @@ export const Actions: Record<string, ActionDef> = {
         if (Number.isNaN(d.getTime())) throw new Error("That schedule time is not valid.");
         scheduledAt = d;
       } else if (args.mode === "queue") {
-        scheduledAt = post.scheduledAt
-          ? post.scheduledAt
+        scheduledAt = toDate(post.scheduledAt)
+          ? toDate(post.scheduledAt)
           : await nextAvailableSlot(db, args.channelIds, args.id, user.id);
       }
-      const channelRows = await db
-        .select()
-        .from(schema.channels)
-        .where(and(inArray(schema.channels.id, args.channelIds), eq(schema.channels.userId, user.id)));
+      const channelRows = await channelsByIds(db, args.channelIds, user.id);
       if (channelRows.length === 0) {
         throw new Error("Pick at least one channel that still exists.");
       }
       await db
-        .update(schema.posts)
-        .set({
+        .collection(COLLECTIONS.posts)
+        .doc(String(args.id))
+        .update({
           title: args.title,
           content: args.content,
           hashtags: args.hashtags,
@@ -1019,21 +1157,38 @@ export const Actions: Record<string, ActionDef> = {
               : args.mode === "queue"
                 ? "queued"
                 : "draft",
-          scheduledAt,
-          updatedAt: new Date(),
-        })
-        .where(eq(schema.posts.id, args.id));
-      await db
-        .delete(schema.postTargets)
-        .where(eq(schema.postTargets.postId, args.id));
+          scheduledAt: scheduledAt ? Timestamp.fromDate(scheduledAt) : null,
+          updatedAt: Timestamp.now(),
+        });
+      const oldTargets = await targetsOfPost(db, args.id);
+      for (let i = 0; i < oldTargets.length; i += 400) {
+        const batch = db.batch();
+        for (const t of oldTargets.slice(i, i + 400)) {
+          batch.delete(
+            db.collection(COLLECTIONS.postTargets).doc(String(t.id)),
+          );
+        }
+        await batch.commit();
+      }
       for (const ch of channelRows) {
-        await db.insert(schema.postTargets).values({
+        const targetId = await nextId(db, COLLECTIONS.postTargets);
+        const target: PostTargetDoc = {
+          id: targetId,
           postId: args.id,
           channelId: ch.id,
           platform: ch.platform,
           handle: ch.displayName || ch.handle,
           status: "pending",
-        });
+          externalUrl: null,
+          views: null,
+          note: null,
+          error: null,
+          publishedAt: null,
+        };
+        await db
+          .collection(COLLECTIONS.postTargets)
+          .doc(String(targetId))
+          .set(target);
       }
       return okResponse;
     },
@@ -1044,10 +1199,17 @@ export const Actions: Record<string, ActionDef> = {
     handler: async (db, args): Promise<Ok> => {
       const user = await requireUser(db, args.sessionToken);
       await ownedPost(db, user, args.id);
-      await db
-        .delete(schema.postTargets)
-        .where(eq(schema.postTargets.postId, args.id));
-      await db.delete(schema.posts).where(eq(schema.posts.id, args.id));
+      const targets = await targetsOfPost(db, args.id);
+      for (let i = 0; i < targets.length; i += 400) {
+        const batch = db.batch();
+        for (const t of targets.slice(i, i + 400)) {
+          batch.delete(
+            db.collection(COLLECTIONS.postTargets).doc(String(t.id)),
+          );
+        }
+        await batch.commit();
+      }
+      await db.collection(COLLECTIONS.posts).doc(String(args.id)).delete();
       return okResponse;
     },
   }),
@@ -1063,23 +1225,20 @@ export const Actions: Record<string, ActionDef> = {
       if (post.status === "published") {
         throw new Error("This post is already published everywhere.");
       }
-      const targets = await db
-        .select()
-        .from(schema.postTargets)
-        .where(eq(schema.postTargets.postId, args.id));
+      const targets = await targetsOfPost(db, args.id);
       // Retry only what hasn't gone out; a fresh publish takes everything pending.
       for (const t of targets) {
         if (t.status === "pending" || t.status === "failed") {
           await db
-            .update(schema.postTargets)
-            .set({ status: "publishing", error: null })
-            .where(eq(schema.postTargets.id, t.id));
+            .collection(COLLECTIONS.postTargets)
+            .doc(String(t.id))
+            .update({ status: "publishing", error: null });
         }
       }
       await db
-        .update(schema.posts)
-        .set({ status: "publishing", updatedAt: new Date() })
-        .where(eq(schema.posts.id, args.id));
+        .collection(COLLECTIONS.posts)
+        .doc(String(args.id))
+        .update({ status: "publishing", updatedAt: Timestamp.now() });
       await dispatchPublish(db, args.id);
       return okResponse;
     },
@@ -1099,14 +1258,17 @@ export const Actions: Record<string, ActionDef> = {
     }),
     handler: async (db, args): Promise<Ok> => {
       const user = await requireUser(db, args.sessionToken);
-      const trows = await db.select().from(schema.postTargets).where(eq(schema.postTargets.id, args.targetId)).limit(1);
-      const tgt = trows[0];
+      const tgt = await getDocById<PostTargetDoc>(
+        db,
+        COLLECTIONS.postTargets,
+        args.targetId,
+      );
       if (!tgt) throw new Error("That post no longer exists.");
       await ownedPost(db, user, tgt.postId);
       await db
-        .update(schema.postTargets)
-        .set({ note: args.note ? args.note : null })
-        .where(eq(schema.postTargets.id, args.targetId));
+        .collection(COLLECTIONS.postTargets)
+        .doc(String(args.targetId))
+        .update({ note: args.note ? args.note : null });
       return okResponse;
     },
   }),
@@ -1126,12 +1288,12 @@ export const Actions: Record<string, ActionDef> = {
         .filter(Boolean);
       if (!existing.includes(clean.toLowerCase())) {
         await db
-          .update(schema.posts)
-          .set({
+          .collection(COLLECTIONS.posts)
+          .doc(String(args.postId))
+          .update({
             hashtags: `${post.hashtags} ${clean}`.trim(),
-            updatedAt: new Date(),
-          })
-          .where(eq(schema.posts.id, args.postId));
+            updatedAt: Timestamp.now(),
+          });
       }
       return okResponse;
     },
@@ -1220,15 +1382,16 @@ export const Actions: Record<string, ActionDef> = {
         error: string | null;
       }[]) {
         await db
-          .update(schema.postTargets)
-          .set({
+          .collection(COLLECTIONS.postTargets)
+          .doc(String(r.targetId))
+          .update({
             status: r.status,
             externalUrl: r.externalUrl,
             views: r.views,
             error: r.error,
-            publishedAt: r.status === "published" ? now : null,
-          })
-          .where(eq(schema.postTargets.id, r.targetId));
+            publishedAt:
+              r.status === "published" ? Timestamp.fromDate(now) : null,
+          });
       }
       await settlePost(db, args.postId);
       return okResponse;

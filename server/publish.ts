@@ -11,19 +11,29 @@
 // Next Available slots and the 15-minute auto-publisher all behave exactly
 // as in the original; only the final hand-off to the platforms differs,
 // and the README says so plainly.
-import { asc, eq, inArray } from "drizzle-orm";
-import type { Db } from "./db";
-import * as schema from "./schema";
+import { Timestamp, toDate, type Db } from "./db";
+import {
+  COLLECTIONS,
+  type PostDoc,
+  type PostTargetDoc,
+} from "./schema";
 
 export const NO_PUBLISHER_REASON =
   "Not posted: this standalone copy has no connected publishing agent. In the Muse version of PostBoard, your Muse agent posts through your connected accounts; this Vercel copy holds no platform logins, so it cannot post for real.";
 
+async function targetsOfPost(db: Db, postId: number): Promise<PostTargetDoc[]> {
+  const snap = await db
+    .collection(COLLECTIONS.postTargets)
+    .where("postId", "==", postId)
+    .get();
+  return snap.docs
+    .map((d) => d.data() as PostTargetDoc)
+    .sort((a, b) => a.id - b.id);
+}
+
 /** Settles a post from its targets' states, same rule as the original. */
 export async function settlePost(db: Db, postId: number): Promise<void> {
-  const targets = await db
-    .select()
-    .from(schema.postTargets)
-    .where(eq(schema.postTargets.postId, postId));
+  const targets = await targetsOfPost(db, postId);
   const publishedCount = targets.filter(
     (t) => t.status === "published",
   ).length;
@@ -40,13 +50,13 @@ export async function settlePost(db: Db, postId: number): Promise<void> {
           ? "partial"
           : "failed";
     await db
-      .update(schema.posts)
-      .set({
+      .collection(COLLECTIONS.posts)
+      .doc(String(postId))
+      .update({
         status,
-        publishedAt: publishedCount > 0 ? now : null,
-        updatedAt: now,
-      })
-      .where(eq(schema.posts.id, postId));
+        publishedAt: publishedCount > 0 ? Timestamp.fromDate(now) : null,
+        updatedAt: Timestamp.fromDate(now),
+      });
   }
 }
 
@@ -56,20 +66,16 @@ export async function settlePost(db: Db, postId: number): Promise<void> {
  * failed (see the note at the top of this file).
  */
 export async function dispatchPublish(db: Db, postId: number): Promise<void> {
-  const targets = await db
-    .select()
-    .from(schema.postTargets)
-    .where(eq(schema.postTargets.postId, postId))
-    .orderBy(asc(schema.postTargets.id));
+  const targets = await targetsOfPost(db, postId);
   const active = targets.filter(
     (t) => t.status === "publishing" || t.status === "pending",
   );
   if (active.length === 0) return;
   for (const t of active) {
     await db
-      .update(schema.postTargets)
-      .set({ status: "failed", error: NO_PUBLISHER_REASON, publishedAt: null })
-      .where(eq(schema.postTargets.id, t.id));
+      .collection(COLLECTIONS.postTargets)
+      .doc(String(t.id))
+      .update({ status: "failed", error: NO_PUBLISHER_REASON, publishedAt: null });
   }
   await settlePost(db, postId);
 }
@@ -83,52 +89,55 @@ export async function dispatchPublish(db: Db, postId: number): Promise<void> {
 export async function publishDuePosts(db: Db): Promise<{ dispatched: number }> {
   const now = new Date();
   let dispatched = 0;
-  const due = await db
-    .select()
-    .from(schema.posts)
-    .where(inArray(schema.posts.status, ["queued", "scheduled"]))
-    .orderBy(asc(schema.posts.scheduledAt))
-    .limit(50);
+  const dueSnap = await db
+    .collection(COLLECTIONS.posts)
+    .where("status", "in", ["queued", "scheduled"])
+    .get();
+  const due = dueSnap.docs
+    .map((d) => d.data() as PostDoc)
+    .sort((a, b) => {
+      const at = toDate(a.scheduledAt)?.getTime() ?? Number.MAX_SAFE_INTEGER;
+      const bt = toDate(b.scheduledAt)?.getTime() ?? Number.MAX_SAFE_INTEGER;
+      return at - bt;
+    })
+    .slice(0, 50);
   for (const p of due) {
-    if (!p.scheduledAt || p.scheduledAt.getTime() > now.getTime()) continue;
-    const targets = await db
-      .select()
-      .from(schema.postTargets)
-      .where(eq(schema.postTargets.postId, p.id));
+    const scheduledAt = toDate(p.scheduledAt);
+    if (!scheduledAt || scheduledAt.getTime() > now.getTime()) continue;
+    const targets = await targetsOfPost(db, p.id);
     let any = false;
     for (const t of targets) {
       if (t.status === "pending" || t.status === "failed") {
         await db
-          .update(schema.postTargets)
-          .set({ status: "publishing", error: null })
-          .where(eq(schema.postTargets.id, t.id));
+          .collection(COLLECTIONS.postTargets)
+          .doc(String(t.id))
+          .update({ status: "publishing", error: null });
         any = true;
       }
     }
     if (!any) continue;
     await db
-      .update(schema.posts)
-      .set({ status: "publishing", updatedAt: now })
-      .where(eq(schema.posts.id, p.id));
+      .collection(COLLECTIONS.posts)
+      .doc(String(p.id))
+      .update({ status: "publishing", updatedAt: Timestamp.fromDate(now) });
     await dispatchPublish(db, p.id);
     dispatched++;
   }
-  const stuck = await db
-    .select()
-    .from(schema.posts)
-    .where(eq(schema.posts.status, "publishing"))
-    .limit(20);
-  for (const p of stuck) {
-    if (now.getTime() - p.updatedAt.getTime() < 30 * 60_000) continue;
-    const targets = await db
-      .select()
-      .from(schema.postTargets)
-      .where(eq(schema.postTargets.postId, p.id));
+  const stuckSnap = await db
+    .collection(COLLECTIONS.posts)
+    .where("status", "==", "publishing")
+    .limit(20)
+    .get();
+  for (const docSnap of stuckSnap.docs) {
+    const p = docSnap.data() as PostDoc;
+    const updatedAt = toDate(p.updatedAt);
+    if (!updatedAt || now.getTime() - updatedAt.getTime() < 30 * 60_000) continue;
+    const targets = await targetsOfPost(db, p.id);
     if (!targets.some((t) => t.status === "publishing")) continue;
     await db
-      .update(schema.posts)
-      .set({ updatedAt: now })
-      .where(eq(schema.posts.id, p.id));
+      .collection(COLLECTIONS.posts)
+      .doc(String(p.id))
+      .update({ updatedAt: Timestamp.fromDate(now) });
     await dispatchPublish(db, p.id);
     dispatched++;
   }

@@ -1,14 +1,10 @@
-// PostBoard database schema — Postgres edition (Neon), for the standalone
-// Vercel deployment. Same tables, columns and meaning as the Muse
-// original's SQLite schema; only the dialect changed (SERIAL ids,
-// TIMESTAMPTZ instants) so the data is portable.
-import {
-  integer,
-  pgTable,
-  serial,
-  text,
-  timestamp,
-} from "drizzle-orm/pg-core";
+// PostBoard database schema — Firestore edition, for the standalone
+// Vercel deployment. Same collections, fields and meaning as the Muse
+// original's tables; only the store changed (Firestore documents instead
+// of SQL rows). Document ids are the string form of each document's
+// integer `id` field (see nextId in db.ts), and instants are stored as
+// Firestore Timestamps.
+import type { Timestamp } from "firebase-admin/firestore";
 
 export const PLATFORMS = [
   "youtube",
@@ -19,61 +15,7 @@ export const PLATFORMS = [
   "x",
   "linkedin",
 ] as const;
-
-export const settings = pgTable("settings", {
-  key: text("key").primaryKey(),
-  value: text("value").notNull().default(""),
-});
-
-export const users = pgTable("users", {
-  id: serial("id").primaryKey(),
-  email: text("email").notNull().unique(),
-  googleName: text("google_name").notNull().default(""),
-  displayName: text("display_name").notNull().default(""),
-  googleAvatarUrl: text("google_avatar_url"),
-  avatarBlobKey: text("avatar_blob_key"),
-  createdAt: timestamp("created_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-  lastLoginAt: timestamp("last_login_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-});
-
-export const sessions = pgTable("sessions", {
-  id: serial("id").primaryKey(),
-  tokenHash: text("token_hash").notNull().unique(),
-  userId: integer("user_id").notNull(),
-  createdAt: timestamp("created_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
-});
-
-export const groups = pgTable("groups", {
-  id: serial("id").primaryKey(),
-  name: text("name").notNull(),
-  userId: integer("user_id"),
-  createdAt: timestamp("created_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-});
-
-export const channels = pgTable("channels", {
-  id: serial("id").primaryKey(),
-  userId: integer("user_id"),
-  platform: text("platform", { enum: PLATFORMS }).notNull(),
-  handle: text("handle").notNull(),
-  displayName: text("display_name").notNull().default(""),
-  groupId: integer("group_id"),
-  avatarBlobKey: text("avatar_blob_key"),
-  connected: integer("connected").notNull().default(1),
-  connectionNote: text("connection_note"),
-  scheduleJson: text("schedule_json").notNull().default(""),
-  createdAt: timestamp("created_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-});
+export type Platform = (typeof PLATFORMS)[number];
 
 export const POST_STATUSES = [
   "draft",
@@ -84,30 +26,7 @@ export const POST_STATUSES = [
   "partial",
   "failed",
 ] as const;
-
-export const posts = pgTable("posts", {
-  id: serial("id").primaryKey(),
-  userId: integer("user_id"),
-  title: text("title").notNull().default(""),
-  content: text("content").notNull(),
-  hashtags: text("hashtags").notNull().default(""),
-  mediaUrl: text("media_url").notNull().default(""),
-  mediaBlobKey: text("media_blob_key"),
-  mediaMime: text("media_mime"),
-  mediaName: text("media_name"),
-  linkUrl: text("link_url").notNull().default(""),
-  firstComment: text("first_comment").notNull().default(""),
-  libraryItemId: integer("library_item_id"),
-  status: text("status", { enum: POST_STATUSES }).notNull().default("draft"),
-  scheduledAt: timestamp("scheduled_at", { withTimezone: true }),
-  publishedAt: timestamp("published_at", { withTimezone: true }),
-  createdAt: timestamp("created_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-  updatedAt: timestamp("updated_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-});
+export type PostStatus = (typeof POST_STATUSES)[number];
 
 export const TARGET_STATUSES = [
   "pending",
@@ -116,34 +35,108 @@ export const TARGET_STATUSES = [
   "failed",
   "skipped",
 ] as const;
+export type TargetStatus = (typeof TARGET_STATUSES)[number];
 
-export const postTargets = pgTable("post_targets", {
-  id: serial("id").primaryKey(),
-  postId: integer("post_id").notNull(),
-  channelId: integer("channel_id").notNull(),
-  platform: text("platform", { enum: PLATFORMS }).notNull(),
-  handle: text("handle").notNull(),
-  status: text("status", { enum: TARGET_STATUSES })
-    .notNull()
-    .default("pending"),
-  externalUrl: text("external_url"),
-  views: integer("views"),
-  note: text("note"),
-  error: text("error"),
-  publishedAt: timestamp("published_at", { withTimezone: true }),
-});
+/** Firestore collection names — identical to the original table names. */
+export const COLLECTIONS = {
+  settings: "settings",
+  users: "users",
+  sessions: "sessions",
+  groups: "groups",
+  channels: "channels",
+  posts: "posts",
+  postTargets: "post_targets",
+  libraryItems: "library_items",
+} as const;
 
-export const libraryItems = pgTable("library_items", {
-  id: serial("id").primaryKey(),
-  userId: integer("user_id"),
-  title: text("title").notNull(),
-  mediaUrl: text("media_url").notNull().default(""),
-  mediaBlobKey: text("media_blob_key"),
-  mediaMime: text("media_mime"),
-  mediaName: text("media_name"),
-  source: text("source").notNull().default(""),
-  durationLabel: text("duration_label").notNull().default(""),
-  createdAt: timestamp("created_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-});
+export interface SettingsDoc {
+  key: string;
+  value: string;
+}
+
+export interface UserDoc {
+  id: number;
+  email: string;
+  googleName: string;
+  displayName: string;
+  googleAvatarUrl: string | null;
+  avatarBlobKey: string | null;
+  createdAt: Timestamp;
+  lastLoginAt: Timestamp;
+}
+
+export interface SessionDoc {
+  id: number;
+  tokenHash: string;
+  userId: number;
+  createdAt: Timestamp;
+  expiresAt: Timestamp;
+}
+
+export interface GroupDoc {
+  id: number;
+  name: string;
+  userId: number | null;
+  createdAt: Timestamp;
+}
+
+export interface ChannelDoc {
+  id: number;
+  userId: number | null;
+  platform: Platform;
+  handle: string;
+  displayName: string;
+  groupId: number | null;
+  avatarBlobKey: string | null;
+  connected: number;
+  connectionNote: string | null;
+  scheduleJson: string;
+  createdAt: Timestamp;
+}
+
+export interface PostDoc {
+  id: number;
+  userId: number | null;
+  title: string;
+  content: string;
+  hashtags: string;
+  mediaUrl: string;
+  mediaBlobKey: string | null;
+  mediaMime: string | null;
+  mediaName: string | null;
+  linkUrl: string;
+  firstComment: string;
+  libraryItemId: number | null;
+  status: PostStatus;
+  scheduledAt: Timestamp | null;
+  publishedAt: Timestamp | null;
+  createdAt: Timestamp;
+  updatedAt: Timestamp;
+}
+
+export interface PostTargetDoc {
+  id: number;
+  postId: number;
+  channelId: number;
+  platform: Platform;
+  handle: string;
+  status: TargetStatus;
+  externalUrl: string | null;
+  views: number | null;
+  note: string | null;
+  error: string | null;
+  publishedAt: Timestamp | null;
+}
+
+export interface LibraryItemDoc {
+  id: number;
+  userId: number | null;
+  title: string;
+  mediaUrl: string;
+  mediaBlobKey: string | null;
+  mediaMime: string | null;
+  mediaName: string | null;
+  source: string;
+  durationLabel: string;
+  createdAt: Timestamp;
+}

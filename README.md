@@ -11,11 +11,11 @@ the Muse runtime:
 
 | Piece | Muse version | This copy |
 | --- | --- | --- |
-| Database | Muse-managed SQLite | **Neon Postgres** (free) via `DATABASE_URL` |
+| Database | Muse-managed SQLite | **Firebase Firestore** via the Firebase Admin SDK (credentials from env vars) |
 | Media files | Muse blob storage | **Vercel Blob** (uploads); library videos are static files in `client/public/library/` |
 | Sign-in | Google ID token, verified with Google | Identical — Google ID token, verified with Google |
 | Auto-publisher | Muse schedule, every 15 min | **Vercel Cron**, every 15 min (`vercel.json`) |
-| Starting data | 2 groups, 3 channels, 6 library videos | Identical — loaded by `db/seed.sql`, claimed by the owner on first Google sign-in |
+| Starting data | 2 groups, 3 channels, 6 library videos | Identical — loaded by the one-time setup, claimed by the owner on first Google sign-in |
 
 ## Deploy steps
 
@@ -32,14 +32,26 @@ top of the repo).
 > folder to Git LFS (`git lfs track "client/public/library/*.mp4"`) — the
 > app doesn't care how the files got there.
 
-### 2. Create the database (Neon, free)
+### 2. Create the Firebase project and Firestore database
 
-1. Go to [neon.tech](https://neon.tech) and create a free project (name it
-   `postboard`).
-2. In the Neon dashboard open **Connection Details** and copy the **pooled**
-   connection string — it looks like
-   `postgres://user:password@ep-xxxx-pooler.region.aws.neon.tech/neondb?sslmode=require`.
-   That is your `DATABASE_URL`.
+1. Go to the [Firebase console](https://console.firebase.google.com) and
+   create a **new project named `PostBoard`**. Do **NOT** reuse the
+   Expenify Firebase project — PostBoard gets its own project and its own
+   database, so the two apps can never touch each other's data. (If the
+   PostBoard Google Cloud project from the sign-in setup below already
+   exists, you can add Firebase to that same PostBoard project instead —
+   just never Expenify's.)
+2. In the new project, open **Build → Firestore Database → Create
+   database** and create the database (production mode is fine — this app
+   only ever talks to Firestore from the server, through the Admin SDK,
+   which bypasses security rules).
+3. Open **Project settings → Service accounts → Generate new private
+   key**. Firebase downloads a JSON key file for the server. In the next
+   step you copy three values out of it — `project_id`, `client_email`
+   and `private_key`. **Never commit that JSON file to this repo** (the
+   `.gitignore` blocks the usual file names, but the rule is: the key
+   lives only in Vercel's environment variables). You can delete the
+   downloaded file once the values are in Vercel.
 
 ### 3. Create the Vercel project
 
@@ -57,7 +69,9 @@ Set these in **Vercel → Project → Settings → Environment Variables**
 
 | Variable | Required | What it is |
 | --- | --- | --- |
-| `DATABASE_URL` | Yes | Neon pooled connection string from step 2 |
+| `FIREBASE_PROJECT_ID` | Yes | The `project_id` from the service-account key (step 2) |
+| `FIREBASE_CLIENT_EMAIL` | Yes | The `client_email` from the service-account key |
+| `FIREBASE_PRIVATE_KEY` | Yes | The `private_key` from the service-account key — paste it exactly as it appears in the JSON (with its `\n` escapes or real line breaks; both work). This is a secret: it goes only here, never in the repo |
 | `GOOGLE_CLIENT_ID` | Yes* | Your Google OAuth client ID (`.apps.googleusercontent.com`) — step 5 |
 | `SETUP_SECRET` | Once | Any long random string; used for the one-time setup call in step 6 |
 | `CRON_SECRET` | Recommended | Any long random string; Vercel Cron sends it automatically to protect the publisher endpoint |
@@ -95,18 +109,18 @@ verified result, exactly as in the Muse version.
 
 ### 6. One-time database setup
 
-After the first deploy, create the tables and load your starting data
-(the 2 groups, 3 channels and 6 library videos) with one call:
+After the first deploy, load your starting data (the 2 groups, 3 channels
+and 6 library videos) into Firestore with one call:
 
 ```bash
 curl -X POST https://postboard.vercel.app/api/setup \
   -H "x-setup-secret: YOUR_SETUP_SECRET"
 ```
 
-You should get `{"ok":true,...}`. (Prefer clicking to typing? Open the
-Neon SQL editor and run `db/schema.sql`, then `db/seed.sql`, by hand —
-same result.) The setup is safe to re-run: it never duplicates rows or
-overwrites edits. You can delete `SETUP_SECRET` afterwards.
+You should get `{"ok":true,...}`. Firestore needs no table creation —
+collections appear with their first document, so this call is just the
+seed (`server/seed.ts`). The setup is safe to re-run: it never duplicates
+rows or overwrites edits. You can delete `SETUP_SECRET` afterwards.
 
 Then open the site and **Sign in with Google** as
 `uzair.hasan035@gmail.com` — the groups, channels and library attach to
@@ -148,7 +162,7 @@ cannot be identical outside Muse, and this copy never pretends otherwise:
 
 ```bash
 npm install
-cp .env.example .env   # fill in DATABASE_URL etc.
+cp .env.example .env   # fill in the FIREBASE_* values etc.
 npm run dev            # Vite dev server for the client
 npm run typecheck
 npm run build
@@ -162,7 +176,7 @@ The API functions under `api/` run on Vercel; for local API testing use
 - `client/` — the exact PostBoard UI from the Muse version (React + Vite)
 - `api/actions.ts` — the one RPC endpoint the client calls
 - `api/cron/publish-due.ts` — the 15-minute auto-publisher (Vercel Cron)
-- `api/setup.ts` — one-time database setup endpoint
-- `server/` — the ported actions, schema, publisher and setup SQL
-- `db/schema.sql`, `db/seed.sql` — the database, readable as plain SQL
+- `api/setup.ts` — one-time database setup endpoint (loads the seed)
+- `server/` — the ported actions, Firestore database layer (`db.ts`),
+  data model (`schema.ts`), starting data (`seed.ts`) and publisher
 - `client/public/library/` — the six What Happens When videos

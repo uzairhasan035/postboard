@@ -5,3 +5,9 @@ dist/
 .env*.local
 *.log
 .DS_Store
+
+# Firebase service-account keys — credentials come from environment
+# variables only; never commit a key file.
+*service-account*.json
+*serviceAccount*.json
+firebase-adminsdk*.json
