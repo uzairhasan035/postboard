@@ -1,21 +1,17 @@
 node_modules/
 dist/
-.firebase/
-functions/lib/
+.vercel/
 *.log
 .DS_Store
 
-# Functions environment files hold real secrets — never commit them.
-# (functions/.env.example is the only exception: placeholders only.)
+# Local env files hold real secrets — never commit them.
+# (.env.example is the only exception: placeholders only.)
 .env
 .env.*
 !.env.example
-functions/.env
-functions/.env.*
-!functions/.env.example
 
 # Firebase service-account keys — credentials come from environment
-# variables / repo secrets only; never commit a key file.
+# variables only; never commit a key file.
 *service-account*.json
 *serviceAccount*.json
 firebase-adminsdk*.json

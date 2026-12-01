@@ -1,0 +1,142 @@
+// PostBoard database schema — Firestore edition, for the standalone
+// Vercel deployment. Same collections, fields and meaning as the Muse
+// original's tables; only the store changed (Firestore documents instead
+// of SQL rows). Document ids are the string form of each document's
+// integer `id` field (see nextId in db.ts), and instants are stored as
+// Firestore Timestamps.
+import type { Timestamp } from "./db";
+
+export const PLATFORMS = [
+  "youtube",
+  "instagram",
+  "tiktok",
+  "facebook",
+  "threads",
+  "x",
+  "linkedin",
+] as const;
+export type Platform = (typeof PLATFORMS)[number];
+
+export const POST_STATUSES = [
+  "draft",
+  "queued",
+  "scheduled",
+  "publishing",
+  "published",
+  "partial",
+  "failed",
+] as const;
+export type PostStatus = (typeof POST_STATUSES)[number];
+
+export const TARGET_STATUSES = [
+  "pending",
+  "publishing",
+  "published",
+  "failed",
+  "skipped",
+] as const;
+export type TargetStatus = (typeof TARGET_STATUSES)[number];
+
+/** Firestore collection names — identical to the original table names. */
+export const COLLECTIONS = {
+  settings: "settings",
+  users: "users",
+  sessions: "sessions",
+  groups: "groups",
+  channels: "channels",
+  posts: "posts",
+  postTargets: "post_targets",
+  libraryItems: "library_items",
+} as const;
+
+export interface SettingsDoc {
+  key: string;
+  value: string;
+}
+
+export interface UserDoc {
+  id: number;
+  email: string;
+  googleName: string;
+  displayName: string;
+  googleAvatarUrl: string | null;
+  avatarBlobKey: string | null;
+  createdAt: Timestamp;
+  lastLoginAt: Timestamp;
+}
+
+export interface SessionDoc {
+  id: number;
+  tokenHash: string;
+  userId: number;
+  createdAt: Timestamp;
+  expiresAt: Timestamp;
+}
+
+export interface GroupDoc {
+  id: number;
+  name: string;
+  userId: number | null;
+  createdAt: Timestamp;
+}
+
+export interface ChannelDoc {
+  id: number;
+  userId: number | null;
+  platform: Platform;
+  handle: string;
+  displayName: string;
+  groupId: number | null;
+  avatarBlobKey: string | null;
+  connected: number;
+  connectionNote: string | null;
+  scheduleJson: string;
+  createdAt: Timestamp;
+}
+
+export interface PostDoc {
+  id: number;
+  userId: number | null;
+  title: string;
+  content: string;
+  hashtags: string;
+  mediaUrl: string;
+  mediaBlobKey: string | null;
+  mediaMime: string | null;
+  mediaName: string | null;
+  linkUrl: string;
+  firstComment: string;
+  libraryItemId: number | null;
+  status: PostStatus;
+  scheduledAt: Timestamp | null;
+  publishedAt: Timestamp | null;
+  createdAt: Timestamp;
+  updatedAt: Timestamp;
+}
+
+export interface PostTargetDoc {
+  id: number;
+  postId: number;
+  channelId: number;
+  platform: Platform;
+  handle: string;
+  status: TargetStatus;
+  externalUrl: string | null;
+  views: number | null;
+  note: string | null;
+  error: string | null;
+  publishedAt: Timestamp | null;
+}
+
+export interface LibraryItemDoc {
+  id: number;
+  userId: number | null;
+  title: string;
+  mediaUrl: string;
+  mediaBlobKey: string | null;
+  mediaMime: string | null;
+  mediaName: string | null;
+  source: string;
+  durationLabel: string;
+  createdAt: Timestamp;
+}
