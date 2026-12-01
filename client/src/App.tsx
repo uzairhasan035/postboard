@@ -1434,10 +1434,15 @@ function LoginScreen({ onSignedIn, onPrivacy }: { onSignedIn: (token: string, pr
       `&scope=${encodeURIComponent("openid email profile")}` +
       "&prompt=select_account" +
       `&state=${encodeURIComponent(state)}`;
-    const nav = window.open(authUrl, "_top");
-    if (!nav) {
-      setError("Your browser blocked the move to Google's sign-in. Allow pop-ups and redirects for this site, then try again.");
-    }
+    // Navigate this same window to Google. Do NOT go back to
+    // window.open(authUrl, "_top") here: on several phone browsers and
+    // in-app webviews, window.open is treated as a popup request even
+    // with "_top" — it returns null and never navigates, which is the
+    // dead end the previous version misreported as "your browser
+    // blocked the move to Google's sign-in". A location navigation is
+    // an ordinary same-window redirect: popup blockers do not apply to
+    // it, and it needs no return-value check.
+    window.location.assign(authUrl);
   };
 
   // Completes a redirect sign-in. When Google sends the browser back,
