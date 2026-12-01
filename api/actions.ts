@@ -15,8 +15,8 @@
 // rejects any cron schedule more frequent than daily, so the 15-minute
 // publisher is triggered from outside instead (see README step 6).
 import type { VercelRequest, VercelResponse } from "@vercel/node";
-import { runAction } from "../server/actions";
-import { envFromProcess } from "../server/env";
+import { runAction } from "../server/actions.js";
+import { envFromProcess } from "../server/env.js";
 
 /* ------------------------------------------------------------------ */
 /* POST /api/actions — the single RPC endpoint the client talks to:    */
