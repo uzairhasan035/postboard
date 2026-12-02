@@ -1,0 +1,28 @@
+name: Publish due PostBoard posts
+
+# Calls PostBoard's publish-due endpoint every 15 minutes so scheduled
+# posts send themselves. This replaces the cron-job.org job (never set up).
+# The endpoint is authenticated with the CRON_SECRET repo secret, which is
+# also the value set as the CRON_SECRET env var in the Vercel project.
+# GitHub masks secret values in logs automatically; this workflow never
+# prints the URL or the secret — only the HTTP status and response body
+# (which reports ok/dispatched counts and contains no secret).
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish-due:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Call publish-due endpoint
+        run: |
+          http_status=$(curl -s -o /tmp/publish-due.json -w "%{http_code}" "https://postboard-delta.vercel.app/api/cron/publish-due?secret=${{ secrets.CRON_SECRET }}")
+          echo "HTTP status: $http_status"
+          echo "Response:"
+          cat /tmp/publish-due.json
