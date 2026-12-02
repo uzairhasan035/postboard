@@ -148,6 +148,13 @@ export interface PostTargetDoc {
    * as soon as the target settles (published or failed). Only ever
    * set on Facebook video targets. */
   facebookVideoId?: string | null;
+  /** When this target entered "publishing" with a Facebook video
+   * id (set when the upload finishes but processing is still
+   * pending). The 15-minute re-check fails the target once it has
+   * been stuck in "publishing" for over 2 hours, measured from
+   * here; cleared when the target settles. Only ever set on
+   * Facebook video targets. */
+  publishingSince?: Timestamp | null;
 }
 
 /**
