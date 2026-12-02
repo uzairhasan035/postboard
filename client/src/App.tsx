@@ -361,6 +361,16 @@ function tzHour(iso: string, tz: string): number {
   return Number(v) || 0;
 }
 
+/** Buffer-style short time in a zone, e.g. "6:04 PM". */
+function tzTimeLabel(iso: string, tz: string): string {
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  }).format(new Date(iso));
+}
+
 /** The UTC ISO instant of a wall-clock day + time in a zone. */
 function zonedWallToISO(dayKey: string, hour: number, minute: number, tz: string): string {
   const [y = 1970, mo = 1, d = 1] = dayKey.split("-").map(Number);
@@ -1164,39 +1174,131 @@ function RailAvatar({
   );
 }
 
-function CalPostCard({ post, onEdit }: { post: Post; onEdit: (p: Post) => void }) {
-  const firstTarget = post.targets[0];
+/** One entry on the Publish calendar: either a post waiting to go out
+ * (placed at its scheduled time) or one channel target that already
+ * went out (placed at the time PostBoard recorded it as sent). */
+type CalEntry = {
+  key: string;
+  post: Post;
+  target: Post["targets"][number] | null;
+  at: string;
+  kind: "sent" | "scheduled";
+};
+
+function postIsVideo(post: Post): boolean {
+  const src = post.mediaBlobUrl ?? (post.mediaUrl || null);
+  return (
+    (post.mediaMime ?? "").startsWith("video/") ||
+    (src ? /\.(mp4|mov|webm)($|\?)/i.test(src) : false)
+  );
+}
+
+/** Small clapperboard glyph Buffer-style entries use to mark a video. */
+function ReelGlyph({ className }: { className?: string }) {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+      className={className ?? "text-zinc-400"}
+    >
+      <rect x="3" y="5" width="18" height="15" rx="2" />
+      <path d="M3 9.5h18M7.5 5L10 9.5M13.5 5L16 9.5" />
+    </svg>
+  );
+}
+
+/** Calendar thumbnail: the post's real media, with a play badge on video. */
+function CalThumb({ post, className }: { post: Post; className?: string }) {
+  const src = post.mediaBlobUrl ?? (post.mediaUrl || null);
+  const isVideo = postIsVideo(post);
+  const isImage =
+    (post.mediaMime ?? "").startsWith("image/") ||
+    (src ? /\.(png|jpe?g|gif|webp)($|\?)/i.test(src) : false);
+  return (
+    <span
+      className={`relative block shrink-0 overflow-hidden rounded-md bg-[#2b2b2b] ${className ?? "h-9 w-9"}`}
+    >
+      {src && isVideo ? (
+        <video src={src} className="h-full w-full object-cover" muted playsInline preload="metadata" />
+      ) : src && isImage ? (
+        <img src={src} alt="" className="h-full w-full object-cover" />
+      ) : (
+        <span className="flex h-full items-center justify-center px-0.5 text-center font-display text-[8px] font-bold leading-tight text-white/85">
+          {(post.title || post.content).slice(0, 24) || "Post"}
+        </span>
+      )}
+      {isVideo && src ? (
+        <span aria-hidden className="absolute inset-0 flex items-center justify-center">
+          <span className="flex h-4 w-4 items-center justify-center rounded-full bg-black/60">
+            <svg width="8" height="8" viewBox="0 0 24 24" fill="white" aria-hidden>
+              <path d="M6 4l14 8-14 8z" />
+            </svg>
+          </span>
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+/**
+ * Buffer-style calendar entry card (Week grid + Anytime strip): platform
+ * brand icon and time on top, a reel glyph for video, the caption's
+ * first lines, and the thumbnail on the right with a play badge. Sent
+ * entries carry a Sent chip. Clicking opens the detail card — it never
+ * navigates away and never opens the whole page.
+ */
+function CalEntryCard({
+  entry,
+  tz,
+  onOpen,
+}: {
+  entry: CalEntry;
+  tz: string;
+  onOpen: (e: CalEntry) => void;
+}) {
+  const { post } = entry;
+  const platform = entry.target?.platform ?? post.targets[0]?.platform;
+  const isVideo = postIsVideo(post);
+  const timeText =
+    entry.kind === "sent" || post.scheduledAt ? tzTimeLabel(entry.at, tz) : "Anytime";
   return (
     <button
       type="button"
-      onClick={() => onEdit(post)}
-      aria-label={`Edit post: ${post.title || post.content.slice(0, 60)}`}
-      className="flex w-full items-start gap-2 rounded-lg border border-[#3d3d3d] bg-[#262626] p-2 text-left shadow-sm transition hover:bg-[#2c2c2c]"
+      onClick={() => onOpen(entry)}
+      aria-label={`${entry.kind === "sent" ? "Sent" : "Scheduled"} post details: ${post.title || post.content.slice(0, 60)}`}
+      className="block w-full rounded-lg border border-[#3d3d3d] bg-[#262626] p-2 text-left shadow-sm transition hover:bg-[#2c2c2c]"
     >
-      <span className="min-w-0 flex-1">
-        {firstTarget ? (
+      <span className="flex items-center gap-1.5">
+        {platform ? (
           <span
             aria-hidden
-            className="mb-1 flex h-4 w-4 items-center justify-center rounded-full text-[9px] font-black text-white"
-            style={{ backgroundColor: PLATFORM_META[firstTarget.platform].color }}
+            className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[9px] font-black text-white"
+            style={{ backgroundColor: PLATFORM_META[platform].color }}
           >
-            <BrandGlyph k={firstTarget.platform} />
+            <BrandGlyph k={platform} />
           </span>
         ) : null}
-        <span className="line-clamp-3 block text-xs font-medium leading-snug text-zinc-100">
+        <span className="text-[11px] font-semibold text-zinc-100">{timeText}</span>
+        {entry.kind === "sent" ? (
+          <span className="rounded-full bg-[#2e4423] px-1.5 py-px text-[9px] font-bold text-[#c9ecb2]">
+            Sent
+          </span>
+        ) : null}
+        {isVideo ? <ReelGlyph className="ml-auto shrink-0 text-zinc-400" /> : null}
+      </span>
+      <span className="mt-1.5 flex items-start gap-2">
+        <span className="line-clamp-2 min-w-0 flex-1 text-xs font-medium leading-snug text-zinc-200">
           {post.title || post.content}
         </span>
-        <span className={`mt-1 inline-block rounded-full px-1.5 py-px text-[10px] font-bold ${STATUS_STYLE[post.status]}`}>
-          {STATUS_LABEL[post.status]}
-        </span>
+        <CalThumb post={post} className="h-10 w-10" />
       </span>
-      <MediaThumb
-        blobUrl={post.mediaBlobUrl}
-        mediaUrl={post.mediaUrl}
-        mime={post.mediaMime}
-        title={post.title || post.content}
-        className="h-11 w-11 shrink-0 rounded-md"
-      />
     </button>
   );
 }
@@ -5023,7 +5125,7 @@ export function App() {
   // The sent-post preview: clicking a post in Publish → Sent opens this
   // overlay instead of the platform page. No navigation happens, so the
   // list (and its scroll position) is exactly where the user left it.
-  const [sentPreview, setSentPreview] = useState<{ post: Post; target: PostTarget; sentAt: string } | null>(null);
+  const [postCard, setPostCard] = useState<{ post: Post; target: PostTarget | null; at: string; kind: "sent" | "scheduled" } | null>(null);
   const [newHashtag, setNewHashtag] = useState("");
   const [goalsOpen, setGoalsOpen] = useState(false);
   const [goalDrafts, setGoalDrafts] = useState<Record<number, string>>({});
@@ -5237,6 +5339,29 @@ export function App() {
       "Editing a copy of a post you already sent — saving posts it again as a new post. The sent original stays exactly as it is.",
     );
   }
+
+  /** Duplicate: a brand-new draft copy of any post (same channels,
+   * title, caption and media) opened in the composer. The original —
+   * sent or scheduled — is never rewritten. */
+  function duplicatePostIntoComposer(p: Post) {
+    loadSentPostIntoComposerAsRepost(p);
+    setMediaNote(
+      "Duplicated as a new draft — the original post is unchanged. Edit it, then post or schedule it when ready.",
+    );
+  }
+
+  /** Share Link in a Post: a fresh composer post carrying the link. */
+  function shareLinkIntoComposer(url: string) {
+    resetComposer();
+    setLinkUrl(url);
+    setSchedMode("queue");
+    setMediaNote("Sharing a link in a new post — add your caption, pick the channels, and post when ready.");
+    setComposerOpen(true);
+  }
+
+  /** A calendar entry (Month, Week or Anytime) opens the detail card. */
+  const openCalEntry = (e: CalEntry) =>
+    setPostCard({ post: e.post, target: e.target, at: e.at, kind: e.kind });
 
   function openComposer() {
     type SavedDraft = { title?: string; content?: string; hashtags?: string; linkUrl?: string; firstComment?: string };
@@ -5843,6 +5968,28 @@ export function App() {
       }),
     [posts, channelFilter, filterChannelIds, postFilter, selectedTags, noDateOnly],
   );
+
+  // Calendar entries: scheduled/queued posts sit at their scheduled
+  // time; posts that went out contribute one entry per published
+  // channel target, at that target's sent time (falling back to the
+  // post's own sent time). Both kinds render in the Week and Month
+  // grids, placed by day in the calendar's display zone.
+  const calendarEntries = useMemo<CalEntry[]>(() => {
+    const out: CalEntry[] = [];
+    for (const p of calendarPosts) {
+      if (p.status === "published" || p.status === "partial") {
+        for (const t of p.targets) {
+          if (t.status !== "published") continue;
+          const at = t.publishedAt ?? p.publishedAt;
+          if (!at) continue;
+          out.push({ key: `sent-${t.id}`, post: p, target: t, at, kind: "sent" });
+        }
+      } else if (p.scheduledAt) {
+        out.push({ key: `sched-${p.id}`, post: p, target: null, at: p.scheduledAt, kind: "scheduled" });
+      }
+    }
+    return out.sort((a, b) => new Date(a.at).getTime() - new Date(b.at).getTime());
+  }, [calendarPosts]);
 
   // Every distinct tag in use (from post hashtags), with per-tag post counts.
   const { allTags, tagCounts } = useMemo(() => {
@@ -7338,20 +7485,22 @@ export function App() {
             calView === "week" ? (
               <WeekCalendarView
                 posts={calendarPosts}
+                entries={calendarEntries}
                 weekDays={calWeekDays}
                 todayKey={calTodayKey}
                 tz={calTz}
-                onEdit={loadPostIntoComposer}
+                onOpen={openCalEntry}
                 onCreate={openComposer}
                 onCreateAt={(key, hour) => openComposerAt(key, hour, 0, calTz)}
               />
             ) : (
               <MonthCalendarView
                 posts={calendarPosts}
+                entries={calendarEntries}
                 monthFirstKey={calMonthAnchor.firstKey}
                 todayKey={calTodayKey}
                 tz={calTz}
-                onEdit={loadPostIntoComposer}
+                onOpen={openCalEntry}
                 onCreate={openComposer}
                 onCreateAt={(key) => openComposerAt(key, 10, 0, calTz)}
               />
@@ -7646,7 +7795,7 @@ export function App() {
                               onAddTag={(tag) => tagMut.mutate({ postId: e.post.id, tag })}
                               onDeletePost={() => deleteMut.mutate({ id: e.post.id })}
                               onPreview={() =>
-                                setSentPreview({ post: e.post, target: e.target, sentAt: e.sentAt })
+                                setPostCard({ post: e.post, target: e.target, at: e.sentAt, kind: "sent" })
                               }
                             />
                           ))}
@@ -7683,17 +7832,35 @@ export function App() {
               )}
             </section>
           )}
-          {sentPreview ? (
-            <SentPreviewModal
-              post={sentPreview.post}
-              target={sentPreview.target}
-              sentAt={sentPreview.sentAt}
-              channel={channels.find((c) => c.id === sentPreview.target.channelId) ?? null}
-              onClose={() => setSentPreview(null)}
+          {postCard ? (
+            <PostDetailCard
+              post={postCard.post}
+              target={postCard.target}
+              at={postCard.at}
+              kind={postCard.kind}
+              tz={calTz}
+              channel={
+                channels.find(
+                  (c) => c.id === (postCard.target ?? postCard.post.targets[0])?.channelId,
+                ) ?? null
+              }
+              channels={channels}
+              onClose={() => setPostCard(null)}
               onEdit={() => {
-                const p = sentPreview.post;
-                setSentPreview(null);
-                loadSentPostIntoComposerAsRepost(p);
+                const p = postCard.post;
+                const wasSent = postCard.kind === "sent";
+                setPostCard(null);
+                if (wasSent) loadSentPostIntoComposerAsRepost(p);
+                else loadPostIntoComposer(p);
+              }}
+              onDuplicate={() => {
+                const p = postCard.post;
+                setPostCard(null);
+                duplicatePostIntoComposer(p);
+              }}
+              onShareLink={(url) => {
+                setPostCard(null);
+                shareLinkIntoComposer(url);
               }}
             />
           ) : null}
@@ -9622,38 +9789,88 @@ function SentPostCard({
 }
 
 /**
- * Preview of a post that already went out (Publish → Sent). Clicking a
- * sent post opens this overlay only — it never navigates away and never
- * opens the platform page in a new tab. Close (×, backdrop, or Escape)
- * drops straight back to the list, which never moved. Edit loads a COPY
- * of the post into the composer as a new post; the sent record is never
- * rewritten. "Go to post" is still here for when the user explicitly
- * wants the platform page — but only when a real link exists.
+ * Detail card for one post, modelled on Buffer's post card. Clicking a
+ * post anywhere — a Month or Week calendar entry, or a card in the Sent
+ * list — opens this fixed in-app overlay only: it never navigates away
+ * and never opens the platform page unless the user taps "Go to post",
+ * which exists only when the post really has a platform link.
+ *
+ * Header: the entry's date/time in the calendar's display zone, a
+ * "Custom" chip, and a Sent/Scheduled chip. Body: channel avatar + name
+ * + platform badge, the caption with see more / see less, and the media
+ * on the right — a video with controls, an image, or "No media on this
+ * post" for text-only posts. The metrics row shows only values the post
+ * actually reported (today, views); when nothing was reported it reads
+ * "Metrics not available yet" rather than inventing numbers.
+ *
+ * The "…" menu carries Post Details (a fuller in-app detail in this
+ * same overlay), Duplicate Post (a brand-new draft copy opened in the
+ * composer — the original is never rewritten), Share Link in a Post and
+ * Copy link (both only when a real platform link exists; otherwise they
+ * show disabled, with the reason). Edit keeps PostBoard's existing
+ * behaviour: a copy for a sent post, the post itself for a scheduled
+ * one. Everything here comes from PostBoard's own post records — a
+ * "Sent" entry is what PostBoard recorded, not proof of what is live
+ * on the platform.
  */
-function SentPreviewModal({
+function PostDetailCard({
   post,
   target,
-  sentAt,
+  at,
+  kind,
+  tz,
   channel,
+  channels,
   onClose,
   onEdit,
+  onDuplicate,
+  onShareLink,
 }: {
   post: Post;
-  target: SentTarget;
-  sentAt: string;
+  target: SentTarget | null;
+  at: string;
+  kind: "sent" | "scheduled";
+  tz: string;
   channel: Channel | null;
+  channels: Channel[];
   onClose: () => void;
   onEdit: () => void;
+  onDuplicate: () => void;
+  onShareLink: (url: string) => void;
 }) {
-  const meta = PLATFORM_META[target.platform];
+  const firstTarget = target ?? post.targets[0] ?? null;
+  const ch =
+    channel ??
+    (firstTarget ? channels.find((c) => c.id === firstTarget.channelId) ?? null : null);
+  const platform = firstTarget?.platform ?? ch?.platform ?? null;
+  const meta = platform ? PLATFORM_META[platform] : null;
+  const handle = firstTarget?.handle ?? ch?.handle ?? "Post";
   const src = post.mediaBlobUrl ?? (post.mediaUrl || null);
-  const isVideo =
-    (post.mediaMime ?? "").startsWith("video/") ||
-    (src ? /\.(mp4|mov|webm)($|\?)/i.test(src) : false);
+  const isVideo = postIsVideo(post);
   const isImage =
     (post.mediaMime ?? "").startsWith("image/") ||
     (src ? /\.(png|jpe?g|gif|webp)($|\?)/i.test(src) : false);
   const tags = post.hashtags.split(/\s+/).filter(Boolean);
+  const externalUrl =
+    target?.externalUrl ?? post.targets.find((t) => t.externalUrl)?.externalUrl ?? null;
+  const views = target?.views ?? null;
+  const metrics = platform ? SENT_METRICS[platform] : [];
+  const [captionOpen, setCaptionOpen] = useState(false);
+  const [showDetails, setShowDetails] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const { open: menuOpen, setOpen: setMenuOpen, toggle: toggleMenu, ref: menuRef } =
+    useDropdown<HTMLSpanElement>();
+  const captionLong = post.content.length > 240;
+  const captionShown =
+    captionOpen || !captionLong ? post.content : `${post.content.slice(0, 240).trimEnd()}… `;
+  const whenLabel = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  }).format(new Date(at));
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
@@ -9661,149 +9878,415 @@ function SentPreviewModal({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
+
+  const channelBadge = meta && platform ? (
+    <span
+      aria-hidden
+      className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[8px] font-black text-white"
+      style={{ backgroundColor: meta.color }}
+    >
+      <BrandGlyph k={brandKeyFromLabel(meta.label)} />
+    </span>
+  ) : null;
+
+  const avatarBlock = ch ? (
+    <Avatar channel={ch} size={40} />
+  ) : meta && platform ? (
+    <span
+      aria-hidden
+      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full font-display text-base text-white"
+      style={{ backgroundColor: meta.color, fontWeight: 800 }}
+    >
+      <BrandGlyph k={platform} />
+    </span>
+  ) : null;
+
+  const metricsBlock = (
+    <div className="border-t border-[#2b2b2b] pt-3">
+      {views == null ? (
+        <p className="text-[13px] text-zinc-500">Metrics not available yet</p>
+      ) : (
+        <dl className="grid grid-cols-3 gap-x-3 gap-y-3 sm:grid-cols-4">
+          {metrics.map((m) => (
+            <div key={m.label} className="min-w-0">
+              <dt className="truncate text-[11px] font-medium text-zinc-400">{m.label}</dt>
+              <dd className="mt-0.5 font-display text-base font-bold text-zinc-100">
+                {m.isViews ? views.toLocaleString() : "—"}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
+    </div>
+  );
+
   return (
     <div
       className="fixed inset-0 z-[65] flex items-center justify-center bg-black/75 p-4"
       role="dialog"
       aria-modal="true"
-      aria-label={`Preview of sent post to ${target.handle}`}
+      aria-label={`Post details for ${handle}`}
     >
       <button
         type="button"
-        aria-label="Close preview"
+        aria-label="Close details"
         onClick={onClose}
         className="absolute inset-0 h-full w-full cursor-default"
       />
-      <div className="relative max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl bg-[#1e1e1e] p-4 shadow-2xl ring-1 ring-white/10">
-        <div className="flex items-start gap-3 pr-10">
-          {channel ? (
-            <Avatar channel={channel} size={40} />
+      <div className="relative max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-[#1e1e1e] p-4 shadow-2xl ring-1 ring-white/10">
+        {/* Header: date/time + Custom chip + Sent/Scheduled chip */}
+        <div className="flex flex-wrap items-center gap-2 pr-10">
+          <p className="text-[15px] font-semibold text-zinc-100">{whenLabel}</p>
+          <span aria-hidden className="text-zinc-500">•</span>
+          <span className="rounded-md border border-[#3a3a3a] px-2 py-0.5 text-xs font-medium text-zinc-300">
+            Custom
+          </span>
+          {kind === "sent" ? (
+            <span className="rounded-full bg-[#2e4423] px-2 py-0.5 text-xs font-bold text-[#c9ecb2]">
+              Sent
+            </span>
           ) : (
-            <span
-              aria-hidden
-              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full font-display text-base text-white"
-              style={{ backgroundColor: meta.color, fontWeight: 800 }}
-            >
-              <BrandGlyph k={target.platform} />
+            <span className="rounded-full bg-[#333333] px-2 py-0.5 text-xs font-bold text-zinc-200">
+              Scheduled
             </span>
           )}
-          <div className="min-w-0 flex-1 leading-tight">
-            <p className="flex items-center gap-1.5">
-              <span className="truncate font-semibold text-zinc-100">{target.handle}</span>
-              <span
-                aria-hidden
-                className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[8px] font-black text-white"
-                style={{ backgroundColor: meta.color }}
-              >
-                <BrandGlyph k={brandKeyFromLabel(meta.label)} />
-              </span>
-              <span className="sr-only">on {meta.label}</span>
-            </p>
-            <p className="mt-0.5 text-xs text-zinc-400">
-              Sent {fmtSentTime(sentAt)} · {meta.label}
-            </p>
-          </div>
-          <span className="shrink-0 rounded-md border border-[#3a3a3a] px-2 py-0.5 text-xs font-medium text-zinc-300">
-            Sent
-          </span>
         </div>
-
-        <div className="mt-3 overflow-hidden rounded-xl bg-black">
-          {src && isVideo ? (
-            <video
-              src={src}
-              className="aspect-[9/16] w-full object-contain"
-              controls
-              autoPlay
-              muted
-              playsInline
-              preload="metadata"
-            />
-          ) : src && isImage ? (
-            <img src={src} alt="" className="w-full object-contain" />
-          ) : (
-            <p className="px-4 py-8 text-center text-sm text-zinc-400">No media on this post.</p>
-          )}
-        </div>
-
-        <div className="mt-3">
-          {post.title ? (
-            <p className="font-semibold leading-snug text-zinc-100">{post.title}</p>
-          ) : null}
-          <p
-            className={`whitespace-pre-line text-sm leading-relaxed text-zinc-200 ${
-              post.title ? "mt-1" : ""
-            }`}
-          >
-            {post.content}
-          </p>
-          {tags.length > 0 ? (
-            <p className="mt-2 flex flex-wrap gap-1.5">
-              {tags.map((t) => (
-                <span
-                  key={t}
-                  className="rounded-full bg-[#2e4423] px-2 py-0.5 text-xs font-medium text-[#c9ecb2]"
-                >
-                  {t}
-                </span>
-              ))}
-            </p>
-          ) : null}
-          {target.note ? (
-            <p className="mt-2 rounded-lg bg-[#262626] px-2.5 py-1.5 text-xs text-zinc-300">
-              <span className="font-semibold text-zinc-100">Note: </span>
-              {target.note}
-            </p>
-          ) : null}
-        </div>
-
-        <div className="mt-3 border-t border-[#2b2b2b] pt-3">
-          {target.views == null ? (
-            <p className="text-[13px] text-zinc-500">Metrics not available yet</p>
-          ) : (
-            <p className="text-sm text-zinc-200">
-              <span className="font-display text-base font-bold text-zinc-100">
-                {target.views.toLocaleString()}
-              </span>{" "}
-              views
-            </p>
-          )}
-        </div>
-
-        <span className="mt-4 flex flex-wrap gap-2">
-          <button
-            type="button"
-            onClick={onEdit}
-            className="min-h-10 flex-1 rounded-lg bg-[#a9dd8e] px-4 text-sm font-bold text-[#14240c]"
-          >
-            Edit
-          </button>
-          {target.externalUrl ? (
-            <a
-              href={target.externalUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="flex min-h-10 items-center rounded-lg border border-[#3a3a3a] px-4 text-sm font-semibold text-zinc-100 hover:bg-white/5"
-            >
-              Go to post
-            </a>
-          ) : null}
-          <button
-            type="button"
-            onClick={onClose}
-            className="min-h-10 rounded-lg border border-[#3a3a3a] px-3 text-sm font-semibold text-zinc-100"
-          >
-            Close
-          </button>
-        </span>
         <button
           type="button"
           onClick={onClose}
-          aria-label="Close preview"
+          aria-label="Close details"
           className="absolute right-3 top-3 flex h-8 w-8 items-center justify-center rounded-lg text-zinc-300 hover:bg-white/5"
         >
           ✕
         </button>
+
+        {showDetails ? (
+          <>
+            <button
+              type="button"
+              onClick={() => setShowDetails(false)}
+              className="mt-3 min-h-8 text-sm font-semibold text-[#a9dd8e] hover:underline"
+            >
+              ← Back to card
+            </button>
+            <div className="mt-2 flex items-start gap-3">
+              {avatarBlock}
+              <div className="min-w-0 flex-1 leading-tight">
+                <p className="flex items-center gap-1.5">
+                  <span className="truncate font-semibold text-zinc-100">{handle}</span>
+                  {channelBadge}
+                  <span className="sr-only">{meta ? `on ${meta.label}` : ""}</span>
+                </p>
+                <p className="mt-0.5 text-xs text-zinc-400">
+                  {kind === "sent" ? "Sent " : "Scheduled for "}
+                  {whenLabel}
+                  {meta ? ` · ${meta.label}` : ""}
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-3 overflow-hidden rounded-xl bg-black">
+              {src && isVideo ? (
+                <video
+                  src={src}
+                  className="max-h-[50vh] w-full object-contain"
+                  controls
+                  playsInline
+                  preload="metadata"
+                />
+              ) : src && isImage ? (
+                <img src={src} alt="" className="max-h-[50vh] w-full object-contain" />
+              ) : (
+                <p className="px-4 py-8 text-center text-sm text-zinc-400">No media on this post</p>
+              )}
+            </div>
+
+            <div className="mt-3">
+              {post.title ? (
+                <p className="font-semibold leading-snug text-zinc-100">{post.title}</p>
+              ) : null}
+              <p
+                className={`whitespace-pre-line text-sm leading-relaxed text-zinc-200 ${
+                  post.title ? "mt-1" : ""
+                }`}
+              >
+                {post.content}
+              </p>
+              {tags.length > 0 ? (
+                <p className="mt-2 flex flex-wrap gap-1.5">
+                  {tags.map((t) => (
+                    <span
+                      key={t}
+                      className="rounded-full bg-[#2e4423] px-2 py-0.5 text-xs font-medium text-[#c9ecb2]"
+                    >
+                      {t}
+                    </span>
+                  ))}
+                </p>
+              ) : null}
+              {post.firstComment ? (
+                <p className="mt-2 text-sm leading-relaxed text-zinc-300">
+                  <span className="font-semibold text-zinc-100">First comment: </span>
+                  {post.firstComment}
+                </p>
+              ) : null}
+              {post.linkUrl ? (
+                <p className="mt-2 break-all text-sm text-zinc-300">
+                  <span className="font-semibold text-zinc-100">Link: </span>
+                  <a href={post.linkUrl} target="_blank" rel="noreferrer" className="text-[#a9dd8e] hover:underline">
+                    {post.linkUrl}
+                  </a>
+                </p>
+              ) : null}
+              {target?.note ? (
+                <p className="mt-2 rounded-lg bg-[#262626] px-2.5 py-1.5 text-xs text-zinc-300">
+                  <span className="font-semibold text-zinc-100">Note: </span>
+                  {target.note}
+                </p>
+              ) : null}
+              {post.targets
+                .filter((t) => t.error)
+                .map((t) => (
+                  <p key={t.id} className="mt-2 rounded-lg bg-[#3a1f1f] px-2.5 py-1.5 text-xs text-red-200">
+                    <span className="font-semibold">{PLATFORM_META[t.platform].label}: </span>
+                    {t.error}
+                  </p>
+                ))}
+            </div>
+
+            {post.targets.length > 0 ? (
+              <div className="mt-3 border-t border-[#2b2b2b] pt-3">
+                <p className="text-xs font-semibold uppercase tracking-wide text-zinc-500">Channels</p>
+                <ul className="mt-2 space-y-1.5">
+                  {post.targets.map((t) => (
+                    <li key={t.id} className="flex items-center gap-2 text-sm text-zinc-300">
+                      <span
+                        aria-hidden
+                        className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[8px] font-black text-white"
+                        style={{ backgroundColor: PLATFORM_META[t.platform].color }}
+                      >
+                        <BrandGlyph k={t.platform} />
+                      </span>
+                      <span className="min-w-0 flex-1 truncate">
+                        {t.handle} · {PLATFORM_META[t.platform].label}
+                      </span>
+                      <span className="shrink-0 rounded-md border border-[#3a3a3a] px-2 py-0.5 text-xs text-zinc-300">
+                        {t.status === "published" ? "Sent" : t.status}
+                      </span>
+                      {t.externalUrl ? (
+                        <a
+                          href={t.externalUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="shrink-0 font-semibold text-[#a9dd8e] hover:underline"
+                        >
+                          Go to post
+                        </a>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+
+            <div className="mt-3">{metricsBlock}</div>
+
+            <span className="mt-4 flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={onEdit}
+                className="min-h-10 flex-1 rounded-lg bg-[#a9dd8e] px-4 text-sm font-bold text-[#14240c]"
+              >
+                Edit
+              </button>
+              {externalUrl ? (
+                <a
+                  href={externalUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="flex min-h-10 items-center rounded-lg border border-[#3a3a3a] px-4 text-sm font-semibold text-zinc-100 hover:bg-white/5"
+                >
+                  Go to post
+                </a>
+              ) : null}
+              <button
+                type="button"
+                onClick={onClose}
+                className="min-h-10 rounded-lg border border-[#3a3a3a] px-3 text-sm font-semibold text-zinc-100"
+              >
+                Close
+              </button>
+            </span>
+          </>
+        ) : (
+          <>
+            <div className="mt-4 flex gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2.5">
+                  {avatarBlock}
+                  <p className="flex min-w-0 items-center gap-1.5">
+                    <span className="truncate font-semibold text-zinc-100">
+                      {ch?.displayName || handle}
+                    </span>
+                    {channelBadge}
+                    <span className="sr-only">{meta ? `on ${meta.label}` : ""}</span>
+                  </p>
+                  {isVideo ? <ReelGlyph className="ml-auto shrink-0 text-zinc-400" /> : null}
+                </div>
+                {post.title ? (
+                  <p className="mt-3 font-semibold leading-snug text-zinc-100">{post.title}</p>
+                ) : null}
+                <p className="mt-2 whitespace-pre-line text-sm leading-relaxed text-zinc-200">
+                  {captionShown}
+                  {captionLong ? (
+                    <button
+                      type="button"
+                      onClick={() => setCaptionOpen((v) => !v)}
+                      className="font-medium text-zinc-400 hover:text-zinc-200"
+                    >
+                      {captionOpen ? "see less" : "see more"}
+                    </button>
+                  ) : null}
+                </p>
+                {post.targets.length > 1 ? (
+                  <p className="mt-2 text-xs leading-relaxed text-zinc-500">
+                    Also on{" "}
+                    {post.targets
+                      .filter((t) => t.id !== firstTarget?.id)
+                      .map((t) => PLATFORM_META[t.platform].label)
+                      .join(", ")}
+                  </p>
+                ) : null}
+              </div>
+              <div className="w-28 shrink-0 sm:w-36">
+                {src && isVideo ? (
+                  <video
+                    src={src}
+                    className="aspect-[4/5] w-full rounded-xl bg-black object-contain"
+                    controls
+                    playsInline
+                    preload="metadata"
+                  />
+                ) : src && isImage ? (
+                  <img src={src} alt="" className="aspect-[4/5] w-full rounded-xl object-cover" />
+                ) : (
+                  <p className="flex aspect-[4/5] w-full items-center justify-center rounded-xl bg-[#262626] px-2 text-center text-xs text-zinc-500">
+                    No media on this post
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="mt-4">{metricsBlock}</div>
+
+            <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[#2b2b2b] pt-3">
+              <button
+                type="button"
+                onClick={onEdit}
+                className="min-h-10 flex-1 rounded-lg bg-[#a9dd8e] px-4 text-sm font-bold text-[#14240c]"
+              >
+                Edit
+              </button>
+              {externalUrl ? (
+                <a
+                  href={externalUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="flex min-h-10 items-center rounded-lg border border-[#3a3a3a] px-4 text-sm font-semibold text-zinc-100 hover:bg-white/5"
+                >
+                  Go to post
+                </a>
+              ) : null}
+              <span ref={menuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={toggleMenu}
+                  aria-haspopup="menu"
+                  aria-expanded={menuOpen}
+                  aria-label="More actions for this post"
+                  className="flex min-h-10 w-10 items-center justify-center rounded-lg border border-[#3a3a3a] text-lg font-bold text-zinc-100 hover:bg-white/5"
+                >
+                  ⋯
+                </button>
+                {menuOpen ? (
+                  <span
+                    role="menu"
+                    aria-label="Post actions"
+                    className={`absolute bottom-full right-0 z-30 mb-1 block w-64 ${DD_PANEL}`}
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className={DD_ITEM}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        setShowDetails(true);
+                      }}
+                    >
+                      <span className="min-w-0 flex-1 truncate">Post Details</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className={DD_ITEM}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onDuplicate();
+                      }}
+                    >
+                      <span className="min-w-0 flex-1 truncate">Duplicate Post</span>
+                    </button>
+                    {externalUrl ? (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className={DD_ITEM}
+                          onClick={() => {
+                            setMenuOpen(false);
+                            onShareLink(externalUrl);
+                          }}
+                        >
+                          <span className="min-w-0 flex-1 truncate">Share Link in a Post</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className={DD_ITEM}
+                          onClick={() => {
+                            void navigator.clipboard
+                              ?.writeText(externalUrl)
+                              .then(() => setCopied(true))
+                              .catch(() => {});
+                            setMenuOpen(false);
+                          }}
+                        >
+                          <span className="min-w-0 flex-1 truncate">Copy link</span>
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <span className={`${DD_ITEM} cursor-not-allowed opacity-50`} aria-disabled="true">
+                          <span className="min-w-0 flex-1 truncate">Share Link in a Post</span>
+                        </span>
+                        <span className="block px-2.5 pb-1 text-xs leading-relaxed text-zinc-500">
+                          No link to share yet — this post has no platform link.
+                        </span>
+                        <span className={`${DD_ITEM} cursor-not-allowed opacity-50`} aria-disabled="true">
+                          <span className="min-w-0 flex-1 truncate">Copy link</span>
+                        </span>
+                        <span className="block px-2.5 pb-2 text-xs leading-relaxed text-zinc-500">
+                          Nothing to copy yet — this post has no platform link.
+                        </span>
+                      </>
+                    )}
+                  </span>
+                ) : null}
+              </span>
+            </div>
+            {copied ? <p className="mt-2 text-xs text-[#a9dd8e]">Link copied</p> : null}
+          </>
+        )}
       </div>
     </div>
   );
@@ -9951,27 +10434,28 @@ const TIME_SLOTS: { label: string; start: number; test: (h: number) => boolean }
 
 function WeekCalendarView({
   posts,
+  entries,
   weekDays,
   todayKey,
   tz,
-  onEdit,
+  onOpen,
   onCreate,
   onCreateAt,
 }: {
   posts: Post[];
+  entries: CalEntry[];
   weekDays: string[];
   todayKey: string;
   tz: string;
-  onEdit: (p: Post) => void;
+  onOpen: (e: CalEntry) => void;
   onCreate: () => void;
   onCreateAt: (dayKey: string, hour: number) => void;
 }) {
   const anytime = posts.filter(
     (p) => (p.status === "queued" || p.status === "draft") && !p.scheduledAt,
   );
-  const scheduled = posts.filter((p) => p.scheduledAt);
   const weekHasPosts = weekDays.some((key) =>
-    scheduled.some((p) => p.scheduledAt && tzDayKey(p.scheduledAt, tz) === key),
+    entries.some((e) => tzDayKey(e.at, tz) === key),
   );
   return (
     <section aria-label="Calendar">
@@ -9986,7 +10470,11 @@ function WeekCalendarView({
           <ul className="mt-2 flex gap-2 overflow-x-auto pb-1">
             {anytime.map((p) => (
               <li key={p.id} className="w-52 shrink-0">
-                <CalPostCard post={p} onEdit={onEdit} />
+                <CalEntryCard
+                  entry={{ key: `any-${p.id}`, post: p, target: null, at: p.createdAt, kind: "scheduled" }}
+                  tz={tz}
+                  onOpen={onOpen}
+                />
               </li>
             ))}
           </ul>
@@ -10026,18 +10514,11 @@ function WeekCalendarView({
                 {slot.label}
               </div>
               {weekDays.map((key) => {
-                const cellPosts = scheduled
+                const cellEntries = entries
                   .filter(
-                    (p) =>
-                      p.scheduledAt &&
-                      tzDayKey(p.scheduledAt, tz) === key &&
-                      slot.test(tzHour(p.scheduledAt, tz)),
+                    (e) => tzDayKey(e.at, tz) === key && slot.test(tzHour(e.at, tz)),
                   )
-                  .sort(
-                    (a, b) =>
-                      new Date(a.scheduledAt ?? 0).getTime() -
-                      new Date(b.scheduledAt ?? 0).getTime(),
-                  );
+                  .sort((a, b) => new Date(a.at).getTime() - new Date(b.at).getTime());
                 const parts = dayParts(key);
                 return (
                   <div
@@ -10071,9 +10552,9 @@ function WeekCalendarView({
                         </span>
                       );
                     })() : null}
-                    {cellPosts.map((p) => (
-                      <div key={p.id} onClick={(e) => e.stopPropagation()}>
-                        <CalPostCard post={p} onEdit={onEdit} />
+                    {cellEntries.map((e) => (
+                      <div key={e.key} onClick={(ev) => ev.stopPropagation()}>
+                        <CalEntryCard entry={e} tz={tz} onOpen={onOpen} />
                       </div>
                     ))}
                   </div>
@@ -10106,25 +10587,34 @@ function WeekCalendarView({
 
 function MonthCalendarView({
   posts,
+  entries,
   monthFirstKey,
   todayKey,
   tz,
-  onEdit,
+  onOpen,
   onCreate,
   onCreateAt,
 }: {
   posts: Post[];
+  entries: CalEntry[];
   monthFirstKey: string;
   todayKey: string;
   tz: string;
-  onEdit: (p: Post) => void;
+  onOpen: (e: CalEntry) => void;
   onCreate: () => void;
   onCreateAt: (dayKey: string) => void;
 }) {
   const anytime = posts.filter(
     (p) => (p.status === "queued" || p.status === "draft") && !p.scheduledAt,
   );
-  const scheduled = posts.filter((p) => p.scheduledAt);
+  const [expandedDays, setExpandedDays] = useState<ReadonlySet<string>>(new Set());
+  const toggleDayExpanded = (key: string) =>
+    setExpandedDays((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
   const [fy = 1970, fm = 1] = monthFirstKey.split("-").map(Number);
   const daysInMonth = new Date(Date.UTC(fy, fm, 0)).getUTCDate();
   const lead = new Date(`${monthFirstKey}T12:00:00Z`).getUTCDay();
@@ -10133,7 +10623,7 @@ function MonthCalendarView({
   const cells = Array.from({ length: cellCount }, (_, i) => shiftDayKey(startKey, i));
   const monthPrefix = monthFirstKey.slice(0, 7);
   const monthHasPosts = cells.some((key) =>
-    scheduled.some((p) => p.scheduledAt && tzDayKey(p.scheduledAt, tz) === key),
+    entries.some((e) => tzDayKey(e.at, tz) === key),
   );
   return (
     <section aria-label="Calendar — month view">
@@ -10148,16 +10638,20 @@ function MonthCalendarView({
           <ul className="mt-2 flex gap-2 overflow-x-auto pb-1">
             {anytime.map((p) => (
               <li key={p.id} className="w-52 shrink-0">
-                <CalPostCard post={p} onEdit={onEdit} />
+                <CalEntryCard
+                  entry={{ key: `any-${p.id}`, post: p, target: null, at: p.createdAt, kind: "scheduled" }}
+                  tz={tz}
+                  onOpen={onOpen}
+                />
               </li>
             ))}
           </ul>
         </div>
       ) : null}
 
-      {scheduled.length === 0 ? (
+      {entries.length === 0 ? (
         <p className="px-4 pb-3 text-sm text-zinc-400 sm:px-6">
-          Nothing is scheduled this month. Tap any day — or its + button — to create a post for that day.
+          Nothing scheduled or sent this month yet. Tap any day — or its + button — to create a post for that day.
         </p>
       ) : null}
       <div className="overflow-x-auto px-4 sm:px-6">
@@ -10179,13 +10673,11 @@ function MonthCalendarView({
               const parts = dayParts(key);
               const inMonth = key.slice(0, 7) === monthPrefix;
               const isToday = key === todayKey;
-              const dayPosts = scheduled
-                .filter((p) => p.scheduledAt && tzDayKey(p.scheduledAt, tz) === key)
-                .sort(
-                  (a, b) =>
-                    new Date(a.scheduledAt ?? 0).getTime() -
-                    new Date(b.scheduledAt ?? 0).getTime(),
-                );
+              const dayEntries = entries
+                .filter((e) => tzDayKey(e.at, tz) === key)
+                .sort((a, b) => new Date(a.at).getTime() - new Date(b.at).getTime());
+              const dayExpanded = expandedDays.has(key);
+              const shownEntries = dayExpanded ? dayEntries : dayEntries.slice(0, 3);
               return (
                 <div
                   key={key}
@@ -10221,41 +10713,56 @@ function MonthCalendarView({
                     +
                   </button>
                   <div className="mt-1 space-y-1">
-                    {dayPosts.slice(0, 3).map((p) => {
-                      const firstTarget = p.targets[0];
+                    {shownEntries.map((e) => {
+                      const platform = e.target?.platform ?? e.post.targets[0]?.platform;
+                      const isVideo = postIsVideo(e.post);
                       return (
-                        <div key={p.id} onClick={(e) => e.stopPropagation()}>
+                        <div key={e.key} onClick={(ev) => ev.stopPropagation()}>
                           <button
                             type="button"
-                            onClick={() => onEdit(p)}
-                            aria-label={`Edit post: ${p.title || p.content.slice(0, 60)}`}
+                            onClick={() => onOpen(e)}
+                            aria-label={`${e.kind === "sent" ? "Sent" : "Scheduled"} post details: ${e.post.title || e.post.content.slice(0, 60)}`}
                             className="flex w-full items-center gap-1.5 rounded-md border border-[#3d3d3d] bg-[#262626] px-1.5 py-1 text-left hover:bg-[#2c2c2c]"
                           >
-                            {firstTarget ? (
+                            {platform ? (
                               <span
                                 aria-hidden
                                 className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-[8px] font-black text-white"
                                 style={{
-                                  backgroundColor: PLATFORM_META[firstTarget.platform].color,
+                                  backgroundColor: PLATFORM_META[platform].color,
                                 }}
                               >
-                                <BrandGlyph k={firstTarget.platform} />
+                                <BrandGlyph k={platform} />
                               </span>
                             ) : null}
-                            <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-zinc-100">
-                              {p.scheduledAt
-                                ? `${hourLabel(tzHour(p.scheduledAt, tz))} · `
-                                : ""}
-                              {p.title || p.content}
+                            <span className="shrink-0 text-[11px] font-medium text-zinc-100">
+                              {tzTimeLabel(e.at, tz)}
+                            </span>
+                            {e.kind === "sent" ? (
+                              <span className="shrink-0 rounded-full bg-[#2e4423] px-1.5 py-px text-[9px] font-bold text-[#c9ecb2]">
+                                Sent
+                              </span>
+                            ) : null}
+                            <span className="ml-auto flex shrink-0 items-center gap-1">
+                              {isVideo ? <ReelGlyph /> : null}
+                              <CalThumb post={e.post} className="h-6 w-6 rounded" />
                             </span>
                           </button>
                         </div>
                       );
                     })}
-                    {dayPosts.length > 3 ? (
-                      <p className="px-1 text-[11px] text-zinc-500">
-                        +{dayPosts.length - 3} more
-                      </p>
+                    {dayEntries.length > 3 ? (
+                      <button
+                        type="button"
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          toggleDayExpanded(key);
+                        }}
+                        aria-expanded={dayExpanded}
+                        className="min-h-6 px-1 text-left text-[11px] font-medium text-zinc-400 hover:text-zinc-200"
+                      >
+                        {dayExpanded ? "Show less" : `+${dayEntries.length - 3} more`}
+                      </button>
                     ) : null}
                   </div>
                 </div>
