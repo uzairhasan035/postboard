@@ -9675,7 +9675,7 @@ function SentPreviewModal({
         className="absolute inset-0 h-full w-full cursor-default"
       />
       <div className="relative max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl bg-[#1e1e1e] p-4 shadow-2xl ring-1 ring-white/10">
-        <div className="flex items-start gap-3">
+        <div className="flex items-start gap-3 pr-10">
           {channel ? (
             <Avatar channel={channel} size={40} />
           ) : (
