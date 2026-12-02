@@ -290,7 +290,7 @@ async function publishToYouTube(
 
 /* ---------------- Facebook ---------------- */
 
-const FB_GRAPH = "https://graph.facebook.com/v21.0";
+const FB_GRAPH = "https://graph.facebook.com/v26.0";
 
 /**
  * Turns a Graph API error body into plain words. Code 190 / 102 means
@@ -361,16 +361,16 @@ async function downloadPostMedia(
 }
 
 /** What Facebook says about a video's processing state, from
- * GET /{video-id}?fields=status. `ready` means the video is live on
- * the Page; `error` means Facebook's transcoder rejected the file
- * (the reason carries the richest detail available —
- * processing_phase.errors first, otherwise the full raw status
- * object, since the live re-posts came back with only phase.status
- * "complete", which names no real cause); `processing`
- * means it is still being worked on; `unknown` means the check
- * itself could not get an answer (a hiccup reaching Facebook, or a
- * 404 while the video is still registering) — not a verdict on the
- * video, so the next re-check looks again. */
+ * GET /{video-id}?fields=status,copyright_check_information. `ready`
+ * means the video is live on the Page; `error` means Facebook
+ * rejected it (the reason carries the richest detail available —
+ * processing_phase.error first, then publishing_phase.publish_status,
+ * otherwise the full raw status object, since the live re-posts came
+ * back with only phase.status "complete", which names no real cause);
+ * `processing` means it is still being worked on; `unknown` means the
+ * check itself could not get an answer (a hiccup reaching Facebook,
+ * or a 404 while the video is still registering) — not a verdict on
+ * the video, so the next re-check looks again. */
 type FacebookVideoStatus =
   | { state: "ready" }
   | { state: "processing" }
@@ -384,7 +384,7 @@ export async function checkFacebookVideoStatus(
   let json: unknown;
   try {
     const res = await fetch(
-      `${FB_GRAPH}/${encodeURIComponent(videoId)}?fields=status`,
+      `${FB_GRAPH}/${encodeURIComponent(videoId)}?fields=status,copyright_check_information`,
       {
         headers: { authorization: `Bearer ${token}` },
         signal: AbortSignal.timeout(20_000),
@@ -408,28 +408,56 @@ export async function checkFacebookVideoStatus(
         video_status?: unknown;
         processing_phase?: {
           status?: unknown;
+          // Meta's field is the singular `error` — the earlier code
+          // read `errors[]`, which never exists on this object.
+          error?: unknown;
           errors?: { message?: unknown }[];
+        };
+        publishing_phase?: {
+          status?: unknown;
+          publish_status?: unknown;
+          publish_time?: unknown;
         };
       }
     | undefined;
+  const copyright = (json as { copyright_check_information?: unknown })
+    ?.copyright_check_information;
   const videoStatus =
     typeof status?.video_status === "string" ? status.video_status : "";
   if (videoStatus === "ready") return { state: "ready" };
   if (videoStatus === "error") {
     const phase = status?.processing_phase;
-    const firstErrorMsg = phase?.errors?.find(
-      (e) => typeof e?.message === "string",
-    )?.message;
+    // Meta reports the processing error in the singular `error`
+    // field; the plural `errors[]` is kept only as a fallback in
+    // case an older response shape ever carries it.
+    const phaseError =
+      typeof phase?.error === "string" && phase.error.length > 0
+        ? phase.error
+        : phase?.errors?.find((e) => typeof e?.message === "string")
+            ?.message;
+    const publishStatus = status?.publishing_phase?.publish_status;
+    const publishStatusText =
+      typeof publishStatus === "string" && publishStatus.length > 0
+        ? `publishing_phase.publish_status: ${JSON.stringify(publishStatus)}`
+        : "";
     // The live re-posts came back with no usable message in
-    // processing_phase.errors — only phase.status "complete", which is
-    // not a real error. So when there is no errors[] message, dump
+    // processing_phase — only phase.status "complete", which is
+    // not a real error. So when there is no error message, dump
     // the full raw status object instead: the real reason is hiding
     // in there somewhere, and a cryptic single word tells nobody
     // anything.
     const detail =
-      typeof firstErrorMsg === "string" && firstErrorMsg.length > 0
-        ? firstErrorMsg
-        : JSON.stringify(status ?? {}).slice(0, 600);
+      typeof phaseError === "string" && phaseError.length > 0
+        ? phaseError
+        : publishStatusText.length > 0
+          ? `${publishStatusText} — ${JSON.stringify(status ?? {}).slice(0, 600)}`
+          : JSON.stringify(status ?? {}).slice(0, 600);
+    // A copyright check result (if Meta returned one) is part of
+    // the verdict too — include it when present.
+    const copyrightText =
+      copyright !== undefined && copyright !== null
+        ? ` Copyright check: ${JSON.stringify(copyright).slice(0, 300)}.`
+        : "";
     // A top-level error object (if Meta returned one alongside the
     // status) carries its own message/code — include it too.
     const topError = (
@@ -447,43 +475,52 @@ export async function checkFacebookVideoStatus(
     const detailText = detail.endsWith(".") ? detail.slice(0, -1) : detail;
     return {
       state: "error",
-      reason: `Not posted: Facebook could not process the video — ${detailText}.${topDetail} The file may not meet Facebook's format requirements; re-export it as a standard MP4 (H.264 video, AAC stereo audio) and try again.`,
+      reason: `Not posted: Facebook could not process the video — ${detailText}.${copyrightText}${topDetail} The file may not meet Facebook's format requirements; re-export it as a standard MP4 (H.264 video, AAC stereo audio) and try again.`,
     };
   }
   return { state: "processing" };
 }
 
 /**
- * Publishes a video to the Page with Meta's documented chunked upload on
- * the /{page-id}/videos edge, all on graph.facebook.com.
+ * Publishes a video to the Page as a Reel, with Meta's Reels flow on
+ * the /{page-id}/video_reels edge (graph v26.0).
  *
- * The old code did one simple multipart POST to graph-video.facebook.com,
- * and Meta's Video API overview marks that host deprecated for video
- * uploads — Facebook refused the file with error 351 ("There was a
- * problem with your video file"). The chunked flow is: start (declares
- * the byte count; Meta returns the upload session id, the byte window
- * it wants, AND the video id — the start phase is where the video id
- * is handed out), transfer (the bytes go up in the windows Meta asks
- * for, as video_file_chunk parts), finish (title + description; Meta
- * publishes the video and returns only success — no id). So the video
- * id must be captured from the start response and carried through to
- * the end; looking for it in the finish response fails even when the
- * upload itself worked. The Page token is used throughout,
- * exactly as the photo path already does. Any phase that fails returns
- * Facebook's real error — never a fake "published".
+ * Why not the feed-video /{page-id}/videos edge any more: the videos
+ * PostBoard posts are vertical 9:16 shorts, which by Facebook's own
+ * product definition are Reels — and since Meta's June 2025 change
+ * every new Facebook video is shared as a Reel. The old code used
+ * Meta's chunked upload on the /{page-id}/videos edge, and every
+ * video through it came back the same way: upload finished,
+ * processing finished, but publishing_phase "not_started" and
+ * video_status "error", with no reason in the response. The upload
+ * and the file were both proven fine (the live-served bytes match
+ * the re-encoded file exactly), so the /videos edge was never
+ * starting the publish step for a vertical short. The Reels flow is
+ * the flow Meta documents for exactly this shape of video, and it is
+ * the hypothesis the next live re-post will confirm or disprove.
  *
- * All three phases post to the SAME edge, /{page-id}/videos, and
- * transfer and finish carry upload_session_id as a parameter — that is
- * the flow Meta's Page Videos reference documents (upload_session_id
- * is listed as a parameter of the videos edge, beside upload_phase,
- * video_file_chunk, start_offset and file_size). An earlier version
- * posted transfer and finish to /{upload-session-id} as a node URL —
- * the session-node form belongs to the Marketing API ad-video flow,
- * not the Page videos edge — and Facebook refused those calls with
- * error 100 "(#100) The parameter target is required". Do not move
- * transfer/finish back to the session-node URL.
+ * The flow is: start (POST /{page-id}/video_reels with
+ * upload_phase=start — Meta returns the video id AND the upload_url
+ * to send the bytes to), transfer (the raw bytes go to that
+ * upload_url on rupload.facebook.com, with the token in an
+ * `Authorization: OAuth` header — NOT Bearer — plus `offset` and
+ * `file_size` headers; the file goes up whole in one request, and
+ * only if Meta answers with an end_offset short of the file size do
+ * the remaining bytes follow), finish (POST /{page-id}/video_reels
+ * with upload_phase=finish, the video id, video_state=PUBLISHED,
+ * title and description — this is the publish step). The Page token
+ * is used throughout, exactly as the photo path already does. Any
+ * phase that fails returns Facebook's real error — never a fake
+ * "published".
+ *
+ * Do not move the transfer back to graph.facebook.com: the bytes
+ * belong on rupload.facebook.com, and the old /{page-id}/videos
+ * transfer (video_file_chunk parts on graph.facebook.com) is the
+ * flow that left publishing never started.
+ *
+ * Exported for the smoke test, like checkFacebookVideoStatus.
  */
-async function publishFacebookVideo(
+export async function publishFacebookVideo(
   pageId: string,
   token: string,
   post: PostDoc,
@@ -491,12 +528,11 @@ async function publishFacebookVideo(
   caption: string,
 ): Promise<PublishOutcome> {
   const auth = { authorization: `Bearer ${token}` };
-  const fileName = post.mediaName || "video.mp4";
   const fileSize = media.bytes.length;
 
-  // Start: declare the upload; Meta returns the session id and the
-  // first byte window it wants.
-  const startRes = await fetch(`${FB_GRAPH}/${pageId}/videos`, {
+  // Start: open a Reel upload; Meta returns the video id and the
+  // upload_url the bytes go to.
+  const startRes = await fetch(`${FB_GRAPH}/${pageId}/video_reels`, {
     method: "POST",
     headers: {
       ...auth,
@@ -504,22 +540,13 @@ async function publishFacebookVideo(
     },
     body: new URLSearchParams({
       upload_phase: "start",
-      file_size: String(fileSize),
     }).toString(),
     signal: AbortSignal.timeout(60_000),
   });
   const startJson = (await startRes.json().catch(() => ({}))) as {
-    upload_session_id?: unknown;
     video_id?: unknown;
-    start_offset?: unknown;
-    end_offset?: unknown;
+    upload_url?: unknown;
   };
-  const sessionId =
-    typeof startJson.upload_session_id === "string"
-      ? startJson.upload_session_id
-      : typeof startJson.upload_session_id === "number"
-        ? String(startJson.upload_session_id)
-        : null;
   // The start phase is the only phase that returns the video id —
   // finish only reports success. Keep it from here through transfer
   // and finish; without it a successful upload has no id to report.
@@ -529,40 +556,30 @@ async function publishFacebookVideo(
       : typeof startJson.video_id === "number"
         ? String(startJson.video_id)
         : null;
-  if (!startRes.ok || !sessionId) {
+  const uploadUrl =
+    typeof startJson.upload_url === "string" ? startJson.upload_url : null;
+  if (!startRes.ok || !startVideoId || !uploadUrl) {
     return { ok: false, reason: facebookErrorReason(startJson) };
   }
-  let startOffset =
-    typeof startJson.start_offset === "number" ? startJson.start_offset : 0;
-  let endOffset =
-    typeof startJson.end_offset === "number" ? startJson.end_offset : fileSize;
 
-  // Transfer: send the windows Meta asks for until the whole file is up.
-  // The loop follows Meta's returned offsets, so it also resumes
-  // correctly if Meta answers with a different window than expected.
-  while (startOffset < fileSize) {
-    const end = Math.min(endOffset, fileSize);
-    if (end <= startOffset) {
-      return {
-        ok: false,
-        reason:
-          "Not posted: Facebook's video upload stalled — it asked for an empty byte window. Try publishing again.",
-      };
-    }
-    const chunk = media.bytes.slice(startOffset, end);
-    const form = new FormData();
-    form.append("upload_phase", "transfer");
-    form.append("upload_session_id", sessionId);
-    form.append("start_offset", String(startOffset));
-    form.append(
-      "video_file_chunk",
-      new Blob([chunk], { type: media.mime }),
-      fileName,
-    );
-    const res = await fetch(`${FB_GRAPH}/${pageId}/videos`, {
+  // Transfer: the raw bytes go to the upload_url on
+  // rupload.facebook.com. The token goes in an `Authorization: OAuth`
+  // header — the rupload host does not take Bearer — with the byte
+  // offset and the total file size as headers. The file goes up
+  // whole in one request; if Meta answers with an end_offset short
+  // of the file size, the remaining bytes follow from that offset.
+  let offset = 0;
+  while (offset < fileSize) {
+    const chunk = media.bytes.slice(offset, fileSize);
+    const res = await fetch(uploadUrl, {
       method: "POST",
-      headers: auth,
-      body: form,
+      headers: {
+        authorization: `OAuth ${token}`,
+        offset: String(offset),
+        file_size: String(fileSize),
+        "content-type": "application/octet-stream",
+      },
+      body: chunk,
       signal: AbortSignal.timeout(300_000),
     });
     const json = (await res.json().catch(() => ({}))) as {
@@ -572,35 +589,33 @@ async function publishFacebookVideo(
     if (!res.ok) {
       return { ok: false, reason: facebookErrorReason(json) };
     }
-    const nextStart =
-      typeof json.start_offset === "number" ? json.start_offset : end;
+    // Meta answers with the byte window it has / wants next. When
+    // it reports no offsets, a 2xx means the chunk landed whole.
     const nextEnd =
       typeof json.end_offset === "number" ? json.end_offset : fileSize;
-    if (nextStart <= startOffset) {
+    if (nextEnd <= offset) {
       return {
         ok: false,
         reason:
-          "Not posted: Facebook's video upload made no progress on a chunk. Try publishing again.",
+          "Not posted: Facebook's Reel upload made no progress on a chunk. Try publishing again.",
       };
     }
-    startOffset = nextStart;
-    endOffset = nextEnd;
+    offset = nextEnd;
   }
 
-  // Finish: title + description; Meta publishes the video.
-  // published=true is explicit: without it a video can finish
-  // uploading and sit unpublished.
+  // Finish: this is the publish step — video_state=PUBLISHED with
+  // the title and description.
   const finishParams = new URLSearchParams({
     upload_phase: "finish",
-    upload_session_id: sessionId,
-    published: "true",
+    video_id: startVideoId,
+    video_state: "PUBLISHED",
   });
   if (post.title?.trim()) {
     finishParams.set("title", post.title.trim().slice(0, 255));
   }
   finishParams.set("description", caption);
   const finishRes = await fetch(
-    `${FB_GRAPH}/${pageId}/videos`,
+    `${FB_GRAPH}/${pageId}/video_reels`,
     {
       method: "POST",
       headers: {
@@ -615,6 +630,7 @@ async function publishFacebookVideo(
     success?: unknown;
     video_id?: unknown;
     post_id?: unknown;
+    id?: unknown;
   };
   if (!finishRes.ok || finishJson.success === false) {
     return { ok: false, reason: facebookErrorReason(finishJson) };
@@ -628,11 +644,15 @@ async function publishFacebookVideo(
       ? finishJson.post_id
       : typeof finishJson.video_id === "string"
         ? finishJson.video_id
-        : typeof finishJson.post_id === "number"
-          ? String(finishJson.post_id)
-          : typeof finishJson.video_id === "number"
-            ? String(finishJson.video_id)
-            : startVideoId;
+        : typeof finishJson.id === "string"
+          ? finishJson.id
+          : typeof finishJson.post_id === "number"
+            ? String(finishJson.post_id)
+            : typeof finishJson.video_id === "number"
+              ? String(finishJson.video_id)
+              : typeof finishJson.id === "number"
+                ? String(finishJson.id)
+                : startVideoId;
   if (!publishedId) {
     return {
       ok: false,
@@ -642,16 +662,13 @@ async function publishFacebookVideo(
   }
   // Finish only means the bytes arrived — Facebook still has to
   // transcode the video, and a file it can't process never appears
-  // on the Page even though the upload "succeeded". That is what
-  // happened to both test videos: they got video ids, finished, and
-  // were never seen on the Page because the transcoder rejected the
-  // files (mono 24 kHz audio, 8-second keyframe gaps, moov at the
-  // end). So poll the video's status: ready means it really
-  // published; error means the transcoder rejected it, and the real
-  // cause belongs on the target. If it is still processing when the
-  // window ends, do NOT call it published — return "processing" and
-  // the target keeps the video id for the 15-minute trigger to
-  // re-check instead of uploading again.
+  // on the Page even though the upload "succeeded". So poll the
+  // video's status: ready means it really published; error means
+  // Facebook rejected it, and the real cause belongs on the target.
+  // If it is still processing when the window ends, do NOT call it
+  // published — return "processing" and the target keeps the video
+  // id for the 15-minute trigger to re-check instead of uploading
+  // again.
   const pollAttempts = 6;
   const pollDelayMs = 12_000;
   for (let attempt = 0; attempt < pollAttempts; attempt++) {
@@ -727,8 +744,8 @@ async function recheckFacebookVideoTarget(
  * the Page token and conn.accountId the Page id — see oauth.ts).
  *
  * Text-only → POST /{page-id}/feed. Photo → multipart POST
- * /{page-id}/photos. Video → Meta's chunked upload on the
- * /{page-id}/videos edge (see publishFacebookVideo). The media bytes
+ * /{page-id}/photos. Video → Meta's Reels flow on the
+ * /{page-id}/video_reels edge (see publishFacebookVideo). The media bytes
  * are sent by this server — the store is private, so Facebook could
  * never fetch a URL for them. Returns the real Facebook post URL on
  * success.
