@@ -1,14 +1,16 @@
 // Publishing in the standalone deployment.
 //
-// YouTube is published directly: when a YouTube channel is connected
+// YouTube and Facebook publish directly: when a channel is connected
 // through the real OAuth sign-in (see oauth.ts), this copy uploads the
-// video to that channel with the stored token and reports the real
-// watch URL. For the other platforms this copy holds verified sign-ins
-// (Instagram / Facebook / Threads connect for real), but their
-// publishing APIs are not wired into this copy, so a dispatch settles
-// those targets as failed with the honest reason below — never a fake
-// "published". In the Muse version of PostBoard, the user's Muse
-// agent posts to those platforms through their connected accounts.
+// video to YouTube with the stored token and reports the real watch
+// URL, and posts to a Facebook Page with the stored Page token and
+// reports the real Facebook post URL. For the other platforms this
+// copy holds verified sign-ins (Instagram / Threads connect for real),
+// but their publishing APIs are not wired into this copy, so a
+// dispatch settles those targets as failed with the honest reason
+// below — never a fake "published". In the Muse version of PostBoard,
+// the user's Muse agent posts to those platforms through their
+// connected accounts.
 // A channel with no verified sign-in fails with that reason instead.
 // The queue, scheduling, Next Available slots and the 15-minute
 // auto-publisher all behave exactly as in the original.
@@ -27,7 +29,7 @@ import {
 } from "./schema.js";
 
 export const NO_PUBLISHER_REASON =
-  "Not posted: this standalone copy publishes directly only to YouTube. In the Muse version of PostBoard, your Muse agent posts through your connected accounts.";
+  "Not posted: this standalone copy publishes directly only to YouTube and Facebook. In the Muse version of PostBoard, your Muse agent posts through your connected accounts.";
 
 async function targetsOfPost(db: Db, postId: number): Promise<PostTargetDoc[]> {
   const snap = await db
@@ -276,11 +278,192 @@ async function publishToYouTube(
   };
 }
 
+/* ---------------- Facebook ---------------- */
+
+const FB_GRAPH = "https://graph.facebook.com/v21.0";
+const FB_GRAPH_VIDEO = "https://graph-video.facebook.com/v21.0";
+
+/**
+ * Turns a Graph API error body into plain words. Code 190 / 102 means
+ * the Page sign-in itself is dead (expired or revoked) — the fix is
+ * reconnecting the channel; code 200 means the sign-in lacks the
+ * permission to publish. Anything else is reported with Facebook's
+ * own message, trimmed, so the failure is never a mystery.
+ */
+function facebookErrorReason(json: unknown): string {
+  const err = (json as { error?: unknown } | null)?.error as
+    | { message?: unknown; type?: unknown; code?: unknown }
+    | undefined;
+  const message = typeof err?.message === "string" ? err.message : "";
+  const code = typeof err?.code === "number" ? err.code : null;
+  if (code === 190 || code === 102) {
+    return `Not posted: Facebook says this Page sign-in is no longer valid${message ? ` (${message})` : ""}. Reconnect the Facebook channel from the Channels page.`;
+  }
+  if (code === 200) {
+    return `Not posted: Facebook refused the post — the Page sign-in doesn't have permission to publish${message ? ` (${message})` : ""}. Reconnect the Facebook channel from the Channels page, and check the PostBoard app still has pages_manage_posts.`;
+  }
+  return `Not posted: Facebook refused the post${code !== null ? ` (error ${code})` : ""}${message ? ` — ${message.slice(0, 200)}` : ""}.`;
+}
+
+/**
+ * Downloads the post's attached media for a direct upload to a
+ * platform. The media lives in a private Blob store, so it is fetched
+ * here with the store token (see fetchBlob) and sent as bytes — the
+ * platform is never asked to fetch a URL it can't reach.
+ */
+async function downloadPostMedia(
+  post: PostDoc,
+  env: PostBoardEnv,
+): Promise<
+  | { ok: true; bytes: Uint8Array; mime: string }
+  | { ok: false; reason: string }
+> {
+  const mediaRef = post.mediaBlobKey || post.mediaUrl;
+  if (!mediaRef || !mediaRef.startsWith("https://")) {
+    return {
+      ok: false,
+      reason:
+        "Not posted: this post's media isn't a file this server can read (the seeded library videos are served as site paths). Attach the media file to the post, then publish again.",
+    };
+  }
+  try {
+    const mediaRes = await fetchBlob(mediaRef, env, {
+      signal: AbortSignal.timeout(120_000),
+    });
+    if (!mediaRes.ok) throw new Error(`HTTP ${mediaRes.status}`);
+    const ct = mediaRes.headers.get("content-type") ?? "";
+    return {
+      ok: true,
+      bytes: new Uint8Array(await mediaRes.arrayBuffer()),
+      mime: post.mediaMime || ct || "application/octet-stream",
+    };
+  } catch {
+    return {
+      ok: false,
+      reason:
+        "Not posted: the media file could not be downloaded for the upload. Try publishing again.",
+    };
+  }
+}
+
+/**
+ * Publishes the post to the connected Facebook Page for real, using
+ * the Page access token stored at connect time (conn.accessToken holds
+ * the Page token and conn.accountId the Page id — see oauth.ts).
+ *
+ * Text-only → POST /{page-id}/feed. Photo → multipart POST
+ * /{page-id}/photos. Video → multipart POST to graph-video
+ * /{page-id}/videos (the simple upload; Meta's resumable upload flow
+ * is for very large files, and a failure there is reported honestly
+ * rather than faked). The media bytes are sent by this server — the
+ * store is private, so Facebook could never fetch a URL for them.
+ * Returns the real Facebook post URL on success.
+ */
+async function publishToFacebook(
+  db: Db,
+  post: PostDoc,
+  target: PostTargetDoc,
+  env: PostBoardEnv,
+): Promise<PublishOutcome> {
+  const conn = await getConnection(db, target.channelId);
+  if (!conn) {
+    return {
+      ok: false,
+      reason:
+        "Not posted: this Facebook channel has no verified sign-in in PostBoard — connect it from the Channels page first.",
+    };
+  }
+  if (!conn.accountId) {
+    return {
+      ok: false,
+      reason:
+        "Not posted: PostBoard doesn't know which Facebook Page this channel is. Reconnect the Facebook channel from the Channels page.",
+    };
+  }
+  let token: string;
+  try {
+    token = (await freshAccessToken(db, conn)).token;
+  } catch (e) {
+    return {
+      ok: false,
+      reason: `Not posted: the Facebook sign-in for this channel couldn't be verified (${e instanceof Error ? e.message : "unknown error"}). Reconnect the channel from the Channels page.`,
+    };
+  }
+  const caption = [captionFor(post, "facebook"), post.hashtags]
+    .filter(Boolean)
+    .join("\n\n")
+    .slice(0, 60000);
+  const pageId = encodeURIComponent(conn.accountId);
+  const auth = { authorization: `Bearer ${token}` };
+  const mediaRef = post.mediaBlobKey || post.mediaUrl;
+
+  if (!mediaRef) {
+    // Text-only post.
+    const res = await fetch(`${FB_GRAPH}/${pageId}/feed`, {
+      method: "POST",
+      headers: {
+        ...auth,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({ message: caption }).toString(),
+      signal: AbortSignal.timeout(60_000),
+    });
+    const json = (await res.json().catch(() => ({}))) as { id?: unknown };
+    if (!res.ok || typeof json.id !== "string") {
+      return { ok: false, reason: facebookErrorReason(json) };
+    }
+    return { ok: true, url: `https://www.facebook.com/${json.id}` };
+  }
+
+  const media = await downloadPostMedia(post, env);
+  if (!media.ok) return { ok: false, reason: media.reason };
+  const isVideo = media.mime.startsWith("video/");
+  const isImage = media.mime.startsWith("image/");
+  if (!isVideo && !isImage) {
+    return {
+      ok: false,
+      reason: `Not posted: Facebook can't post a file of this type (${media.mime}). Attach a photo or a video instead.`,
+    };
+  }
+  const form = new FormData();
+  form.append(
+    "source",
+    new Blob([media.bytes], { type: media.mime }),
+    post.mediaName || (isVideo ? "video.mp4" : "photo.jpg"),
+  );
+  if (isVideo) {
+    form.append("description", caption);
+    if (post.title?.trim()) {
+      form.append("title", post.title.trim().slice(0, 255));
+    }
+  } else {
+    form.append("message", caption);
+  }
+  const endpoint = isVideo
+    ? `${FB_GRAPH_VIDEO}/${pageId}/videos`
+    : `${FB_GRAPH}/${pageId}/photos`;
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: auth,
+    body: form,
+    signal: AbortSignal.timeout(300_000),
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    id?: unknown;
+    post_id?: unknown;
+  };
+  if (!res.ok || typeof json.id !== "string") {
+    return { ok: false, reason: facebookErrorReason(json) };
+  }
+  const postId = typeof json.post_id === "string" ? json.post_id : json.id;
+  return { ok: true, url: `https://www.facebook.com/${postId}` };
+}
+
 /**
  * Dispatches one post that is already flipped to "publishing". YouTube
- * targets upload for real when the channel is connected; every other
- * target settles honestly as failed with its reason (see the note at
- * the top of this file).
+ * and Facebook targets publish for real when the channel is connected;
+ * every other target settles honestly as failed with its reason (see
+ * the note at the top of this file).
  */
 export async function dispatchPublish(
   db: Db,
@@ -299,8 +482,11 @@ export async function dispatchPublish(
   const post = postSnap.exists ? (postSnap.data() as PostDoc) : null;
   for (const t of active) {
     const ref = db.collection(COLLECTIONS.postTargets).doc(String(t.id));
-    if (t.platform === "youtube" && post) {
-      const outcome = await publishToYouTube(db, post, t, env);
+    if ((t.platform === "youtube" || t.platform === "facebook") && post) {
+      const outcome =
+        t.platform === "youtube"
+          ? await publishToYouTube(db, post, t, env)
+          : await publishToFacebook(db, post, t, env);
       if (outcome.ok) {
         // The post result states plainly whether the custom thumbnail
         // went on: a failure is written onto the target's note, where
@@ -333,7 +519,7 @@ export async function dispatchPublish(
     await ref.update({
       status: "failed",
       error: conn
-        ? `Not posted: this channel is connected and verified, but ${t.platform} publishing isn't wired into this standalone copy — it publishes directly only to YouTube. In the Muse version of PostBoard, your Muse agent posts to ${t.platform} through your connected accounts.`
+        ? `Not posted: this channel is connected and verified, but ${t.platform} publishing isn't wired into this standalone copy — it publishes directly only to YouTube and Facebook. In the Muse version of PostBoard, your Muse agent posts to ${t.platform} through your connected accounts.`
         : "Not posted: this channel has no verified platform sign-in — connect it from the Channels page first.",
       publishedAt: null,
     });

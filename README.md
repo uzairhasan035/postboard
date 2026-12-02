@@ -236,16 +236,18 @@ through for your own app.
 Everything you see is the same app, but three things behind the scenes
 cannot be identical outside Muse, and this copy never pretends otherwise:
 
-- **Actually posting to the platforms.** YouTube posts publish directly
-  from this copy once the channel is connected (see "Connecting social
-  accounts" below): the video is uploaded with the stored YouTube token
-  and the real watch URL is reported. For Instagram / Facebook /
-  Threads, connecting and Refresh work for real here, but their
-  publishing APIs are not wired into this copy — a post to one settles
-  as *failed* with that plain reason instead of a fake "published". In
-  the Muse version, your own Muse agent does that posting through
-  your connected accounts. Queueing, scheduling, Next Available slots
-  and retries all work exactly as before.
+- **Actually posting to the platforms.** YouTube and Facebook posts
+  publish directly from this copy once the channel is connected (see
+  "Connecting social accounts" below): the video is uploaded with the
+  stored YouTube token and the real watch URL is reported, and a
+  Facebook post (text, photo or video) is published with the stored
+  Page token and the real Facebook post URL is reported. For
+  Instagram / Threads, connecting and Refresh work for real here, but
+  their publishing APIs are not wired into this copy — a post to one
+  settles as *failed* with that plain reason instead of a fake
+  "published". In the Muse version, your own Muse agent does that
+  posting through your connected accounts. Queueing, scheduling, Next
+  Available slots and retries all work exactly as before.
 - **Connect / Refresh Connection checks.** Identical to the Muse
   version: real OAuth sign-in for YouTube, Instagram, Facebook and
   Threads (below), Refresh re-checks the stored token against the
