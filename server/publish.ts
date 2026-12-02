@@ -282,7 +282,6 @@ async function publishToYouTube(
 /* ---------------- Facebook ---------------- */
 
 const FB_GRAPH = "https://graph.facebook.com/v21.0";
-const FB_GRAPH_VIDEO = "https://graph-video.facebook.com/v21.0";
 
 /**
  * Turns a Graph API error body into plain words. Code 190 / 102 means
@@ -302,6 +301,9 @@ function facebookErrorReason(json: unknown): string {
   }
   if (code === 200) {
     return `Not posted: Facebook refused the post — the Page sign-in doesn't have permission to publish${message ? ` (${message})` : ""}. Reconnect the Facebook channel from the Channels page, and check the PostBoard app still has pages_manage_posts.`;
+  }
+  if (code === 351) {
+    return `Not posted: Facebook refused the video file (error 351)${message ? ` — ${message.slice(0, 200)}` : ""}. Meta only accepts a standard MP4 (H.264 video, AAC audio); re-export the video in that format and try again.`;
   }
   return `Not posted: Facebook refused the post${code !== null ? ` (error ${code})` : ""}${message ? ` — ${message.slice(0, 200)}` : ""}.`;
 }
@@ -350,17 +352,170 @@ async function downloadPostMedia(
 }
 
 /**
+ * Publishes a video to the Page with Meta's documented chunked upload on
+ * the /{page-id}/videos edge, all on graph.facebook.com.
+ *
+ * The old code did one simple multipart POST to graph-video.facebook.com,
+ * and Meta's Video API overview marks that host deprecated for video
+ * uploads — Facebook refused the file with error 351 ("There was a
+ * problem with your video file"). The chunked flow is: start (declares
+ * the byte count; Meta returns a session id and the byte window it
+ * wants), transfer (the bytes go up in the windows Meta asks for, as
+ * video_file_chunk parts), finish (title + description; Meta publishes
+ * the video and returns its ids). The Page token is used throughout,
+ * exactly as the photo path already does. Any phase that fails returns
+ * Facebook's real error — never a fake "published".
+ */
+async function publishFacebookVideo(
+  pageId: string,
+  token: string,
+  post: PostDoc,
+  media: { bytes: Uint8Array; mime: string },
+  caption: string,
+): Promise<PublishOutcome> {
+  const auth = { authorization: `Bearer ${token}` };
+  const fileName = post.mediaName || "video.mp4";
+  const fileSize = media.bytes.length;
+
+  // Start: declare the upload; Meta returns the session id and the
+  // first byte window it wants.
+  const startRes = await fetch(`${FB_GRAPH}/${pageId}/videos`, {
+    method: "POST",
+    headers: {
+      ...auth,
+      "content-type": "application/x-www-form-urlencoded",
+    },
+    body: new URLSearchParams({
+      upload_phase: "start",
+      file_size: String(fileSize),
+    }).toString(),
+    signal: AbortSignal.timeout(60_000),
+  });
+  const startJson = (await startRes.json().catch(() => ({}))) as {
+    upload_session_id?: unknown;
+    start_offset?: unknown;
+    end_offset?: unknown;
+  };
+  const sessionId =
+    typeof startJson.upload_session_id === "string"
+      ? startJson.upload_session_id
+      : typeof startJson.upload_session_id === "number"
+        ? String(startJson.upload_session_id)
+        : null;
+  if (!startRes.ok || !sessionId) {
+    return { ok: false, reason: facebookErrorReason(startJson) };
+  }
+  let startOffset =
+    typeof startJson.start_offset === "number" ? startJson.start_offset : 0;
+  let endOffset =
+    typeof startJson.end_offset === "number" ? startJson.end_offset : fileSize;
+
+  // Transfer: send the windows Meta asks for until the whole file is up.
+  // The loop follows Meta's returned offsets, so it also resumes
+  // correctly if Meta answers with a different window than expected.
+  while (startOffset < fileSize) {
+    const end = Math.min(endOffset, fileSize);
+    if (end <= startOffset) {
+      return {
+        ok: false,
+        reason:
+          "Not posted: Facebook's video upload stalled — it asked for an empty byte window. Try publishing again.",
+      };
+    }
+    const chunk = media.bytes.slice(startOffset, end);
+    const form = new FormData();
+    form.append("upload_phase", "transfer");
+    form.append("start_offset", String(startOffset));
+    form.append(
+      "video_file_chunk",
+      new Blob([chunk], { type: media.mime }),
+      fileName,
+    );
+    const res = await fetch(`${FB_GRAPH}/${encodeURIComponent(sessionId)}`, {
+      method: "POST",
+      headers: auth,
+      body: form,
+      signal: AbortSignal.timeout(300_000),
+    });
+    const json = (await res.json().catch(() => ({}))) as {
+      start_offset?: unknown;
+      end_offset?: unknown;
+    };
+    if (!res.ok) {
+      return { ok: false, reason: facebookErrorReason(json) };
+    }
+    const nextStart =
+      typeof json.start_offset === "number" ? json.start_offset : end;
+    const nextEnd =
+      typeof json.end_offset === "number" ? json.end_offset : fileSize;
+    if (nextStart <= startOffset) {
+      return {
+        ok: false,
+        reason:
+          "Not posted: Facebook's video upload made no progress on a chunk. Try publishing again.",
+      };
+    }
+    startOffset = nextStart;
+    endOffset = nextEnd;
+  }
+
+  // Finish: title + description; Meta publishes the video.
+  const finishParams = new URLSearchParams({ upload_phase: "finish" });
+  if (post.title?.trim()) {
+    finishParams.set("title", post.title.trim().slice(0, 255));
+  }
+  finishParams.set("description", caption);
+  const finishRes = await fetch(
+    `${FB_GRAPH}/${encodeURIComponent(sessionId)}`,
+    {
+      method: "POST",
+      headers: {
+        ...auth,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: finishParams.toString(),
+      signal: AbortSignal.timeout(120_000),
+    },
+  );
+  const finishJson = (await finishRes.json().catch(() => ({}))) as {
+    success?: unknown;
+    video_id?: unknown;
+    post_id?: unknown;
+  };
+  if (!finishRes.ok || finishJson.success === false) {
+    return { ok: false, reason: facebookErrorReason(finishJson) };
+  }
+  const publishedId =
+    typeof finishJson.post_id === "string"
+      ? finishJson.post_id
+      : typeof finishJson.video_id === "string"
+        ? finishJson.video_id
+        : typeof finishJson.post_id === "number"
+          ? String(finishJson.post_id)
+          : typeof finishJson.video_id === "number"
+            ? String(finishJson.video_id)
+            : null;
+  if (!publishedId) {
+    return {
+      ok: false,
+      reason:
+        "Not posted: Facebook accepted the video upload but returned no video id. Check the Page — the video may still appear once processed.",
+    };
+  }
+  return { ok: true, url: `https://www.facebook.com/${publishedId}` };
+}
+
+/**
  * Publishes the post to the connected Facebook Page for real, using
  * the Page access token stored at connect time (conn.accessToken holds
  * the Page token and conn.accountId the Page id — see oauth.ts).
  *
  * Text-only → POST /{page-id}/feed. Photo → multipart POST
- * /{page-id}/photos. Video → multipart POST to graph-video
- * /{page-id}/videos (the simple upload; Meta's resumable upload flow
- * is for very large files, and a failure there is reported honestly
- * rather than faked). The media bytes are sent by this server — the
- * store is private, so Facebook could never fetch a URL for them.
- * Returns the real Facebook post URL on success.
+ * /{page-id}/photos. Video → Meta's chunked upload on the
+ * /{page-id}/videos edge (see publishFacebookVideo). The media bytes
+ * are sent by this server — the store is private, so Facebook could
+ * never fetch a URL for them. Returns the real Facebook post URL on
+ * success.
  */
 async function publishToFacebook(
   db: Db,
@@ -428,24 +583,17 @@ async function publishToFacebook(
       reason: `Not posted: Facebook can't post a file of this type (${media.mime}). Attach a photo or a video instead.`,
     };
   }
+  if (isVideo) {
+    return publishFacebookVideo(pageId, token, post, media, caption);
+  }
   const form = new FormData();
   form.append(
     "source",
     new Blob([media.bytes], { type: media.mime }),
-    post.mediaName || (isVideo ? "video.mp4" : "photo.jpg"),
+    post.mediaName || "photo.jpg",
   );
-  if (isVideo) {
-    form.append("description", caption);
-    if (post.title?.trim()) {
-      form.append("title", post.title.trim().slice(0, 255));
-    }
-  } else {
-    form.append("message", caption);
-  }
-  const endpoint = isVideo
-    ? `${FB_GRAPH_VIDEO}/${pageId}/videos`
-    : `${FB_GRAPH}/${pageId}/photos`;
-  const res = await fetch(endpoint, {
+  form.append("message", caption);
+  const res = await fetch(`${FB_GRAPH}/${pageId}/photos`, {
     method: "POST",
     headers: auth,
     body: form,
