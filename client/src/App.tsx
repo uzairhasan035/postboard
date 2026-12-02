@@ -5020,6 +5020,10 @@ export function App() {
   const [aiNote, setAiNote] = useState("");
   const [discardOpen, setDiscardOpen] = useState(false);
   const [hashtagMgrOpen, setHashtagMgrOpen] = useState(false);
+  // The sent-post preview: clicking a post in Publish → Sent opens this
+  // overlay instead of the platform page. No navigation happens, so the
+  // list (and its scroll position) is exactly where the user left it.
+  const [sentPreview, setSentPreview] = useState<{ post: Post; target: PostTarget; sentAt: string } | null>(null);
   const [newHashtag, setNewHashtag] = useState("");
   const [goalsOpen, setGoalsOpen] = useState(false);
   const [goalDrafts, setGoalDrafts] = useState<Record<number, string>>({});
@@ -5206,6 +5210,32 @@ export function App() {
     setFormError("");
     setPickerOpen(false);
     setComposerOpen(true);
+  }
+
+  /** Editing a post that already went out: the sent record is history
+   * (the server refuses to rewrite it), so this loads a COPY into the
+   * composer as a brand-new post. The media and thumbnail keep pointing
+   * at the same stored files — their blob keys are re-sent, not
+   * re-uploaded — the old schedule is dropped, and saving posts it again.
+   * The original stays exactly as it was sent. */
+  function loadSentPostIntoComposerAsRepost(p: Post) {
+    loadPostIntoComposer(p);
+    setEditingId(null);
+    setMedia(
+      p.mediaBlobUrl || p.mediaName
+        ? { blobKey: p.mediaBlobKey, mime: p.mediaMime, name: p.mediaName, url: p.mediaBlobUrl }
+        : null,
+    );
+    setThumbnail(
+      p.thumbnailBlobUrl || p.thumbnailName
+        ? { blobKey: p.thumbnailBlobKey, mime: p.thumbnailMime, name: p.thumbnailName, url: p.thumbnailBlobUrl }
+        : null,
+    );
+    setScheduleInput("");
+    setSchedMode("queue");
+    setMediaNote(
+      "Editing a copy of a post you already sent — saving posts it again as a new post. The sent original stays exactly as it is.",
+    );
   }
 
   function openComposer() {
@@ -7615,6 +7645,9 @@ export function App() {
                               onSaveNote={(note) => noteMut.mutate({ targetId: e.target.id, note })}
                               onAddTag={(tag) => tagMut.mutate({ postId: e.post.id, tag })}
                               onDeletePost={() => deleteMut.mutate({ id: e.post.id })}
+                              onPreview={() =>
+                                setSentPreview({ post: e.post, target: e.target, sentAt: e.sentAt })
+                              }
                             />
                           ))}
                         </ul>
@@ -7650,6 +7683,20 @@ export function App() {
               )}
             </section>
           )}
+          {sentPreview ? (
+            <SentPreviewModal
+              post={sentPreview.post}
+              target={sentPreview.target}
+              sentAt={sentPreview.sentAt}
+              channel={channels.find((c) => c.id === sentPreview.target.channelId) ?? null}
+              onClose={() => setSentPreview(null)}
+              onEdit={() => {
+                const p = sentPreview.post;
+                setSentPreview(null);
+                loadSentPostIntoComposerAsRepost(p);
+              }}
+            />
+          ) : null}
           {/* Floating help widget */}
           {!composerOpen ? <HelpWidget onGo={goOrgView} /> : null}
 
@@ -9310,6 +9357,7 @@ function SentPostCard({
   onSaveNote,
   onAddTag,
   onDeletePost,
+  onPreview,
 }: {
   post: Post;
   target: SentTarget;
@@ -9318,6 +9366,7 @@ function SentPostCard({
   onSaveNote: (note: string) => void;
   onAddTag: (tag: string) => void;
   onDeletePost: () => void;
+  onPreview: () => void;
 }) {
   const meta = PLATFORM_META[target.platform];
   const [noteOpen, setNoteOpen] = useState(false);
@@ -9333,6 +9382,22 @@ function SentPostCard({
 
   return (
     <li className="rounded-xl border border-[#2b2b2b] bg-[#1b1b1b] p-4 shadow-sm">
+      {/* Tapping the post itself opens the in-app preview overlay — never
+        the platform page. The actions row below stays outside this area,
+        so Go to post / note / tags / delete keep working as before. */}
+      <div
+        role="button"
+        tabIndex={0}
+        aria-label={`Preview sent post to ${target.handle}`}
+        onClick={onPreview}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onPreview();
+          }
+        }}
+        className="cursor-pointer rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-[#a9dd8e]"
+      >
       {/* Header: channel avatar + account + platform, sent time, Custom label */}
       <div className="flex items-start gap-3">
         {channel ? (
@@ -9382,6 +9447,7 @@ function SentPostCard({
             </p>
           ) : null}
         </div>
+      </div>
       </div>
 
       {/* Actions row */}
@@ -9572,6 +9638,194 @@ function SentPostCard({
         )}
       </div>
     </li>
+  );
+}
+
+/**
+ * Preview of a post that already went out (Publish → Sent). Clicking a
+ * sent post opens this overlay only — it never navigates away and never
+ * opens the platform page in a new tab. Close (×, backdrop, or Escape)
+ * drops straight back to the list, which never moved. Edit loads a COPY
+ * of the post into the composer as a new post; the sent record is never
+ * rewritten. "Go to post" is still here for when the user explicitly
+ * wants the platform page — but only when a real link exists.
+ */
+function SentPreviewModal({
+  post,
+  target,
+  sentAt,
+  channel,
+  onClose,
+  onEdit,
+}: {
+  post: Post;
+  target: SentTarget;
+  sentAt: string;
+  channel: Channel | null;
+  onClose: () => void;
+  onEdit: () => void;
+}) {
+  const meta = PLATFORM_META[target.platform];
+  const src = post.mediaBlobUrl ?? (post.mediaUrl || null);
+  const isVideo =
+    (post.mediaMime ?? "").startsWith("video/") ||
+    (src ? /\.(mp4|mov|webm)($|\?)/i.test(src) : false);
+  const isImage =
+    (post.mediaMime ?? "").startsWith("image/") ||
+    (src ? /\.(png|jpe?g|gif|webp)($|\?)/i.test(src) : false);
+  const tags = post.hashtags.split(/\s+/).filter(Boolean);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  return (
+    <div
+      className="fixed inset-0 z-[65] flex items-center justify-center bg-black/75 p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Preview of sent post to ${target.handle}`}
+    >
+      <button
+        type="button"
+        aria-label="Close preview"
+        onClick={onClose}
+        className="absolute inset-0 h-full w-full cursor-default"
+      />
+      <div className="relative max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl bg-[#1e1e1e] p-4 shadow-2xl ring-1 ring-white/10">
+        <div className="flex items-start gap-3">
+          {channel ? (
+            <Avatar channel={channel} size={40} />
+          ) : (
+            <span
+              aria-hidden
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full font-display text-base text-white"
+              style={{ backgroundColor: meta.color, fontWeight: 800 }}
+            >
+              <BrandGlyph k={target.platform} />
+            </span>
+          )}
+          <div className="min-w-0 flex-1 leading-tight">
+            <p className="flex items-center gap-1.5">
+              <span className="truncate font-semibold text-zinc-100">{target.handle}</span>
+              <span
+                aria-hidden
+                className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[8px] font-black text-white"
+                style={{ backgroundColor: meta.color }}
+              >
+                <BrandGlyph k={brandKeyFromLabel(meta.label)} />
+              </span>
+              <span className="sr-only">on {meta.label}</span>
+            </p>
+            <p className="mt-0.5 text-xs text-zinc-400">
+              Sent {fmtSentTime(sentAt)} · {meta.label}
+            </p>
+          </div>
+          <span className="shrink-0 rounded-md border border-[#3a3a3a] px-2 py-0.5 text-xs font-medium text-zinc-300">
+            Sent
+          </span>
+        </div>
+
+        <div className="mt-3 overflow-hidden rounded-xl bg-black">
+          {src && isVideo ? (
+            <video
+              src={src}
+              className="aspect-[9/16] w-full object-contain"
+              controls
+              autoPlay
+              muted
+              playsInline
+              preload="metadata"
+            />
+          ) : src && isImage ? (
+            <img src={src} alt="" className="w-full object-contain" />
+          ) : (
+            <p className="px-4 py-8 text-center text-sm text-zinc-400">No media on this post.</p>
+          )}
+        </div>
+
+        <div className="mt-3">
+          {post.title ? (
+            <p className="font-semibold leading-snug text-zinc-100">{post.title}</p>
+          ) : null}
+          <p
+            className={`whitespace-pre-line text-sm leading-relaxed text-zinc-200 ${
+              post.title ? "mt-1" : ""
+            }`}
+          >
+            {post.content}
+          </p>
+          {tags.length > 0 ? (
+            <p className="mt-2 flex flex-wrap gap-1.5">
+              {tags.map((t) => (
+                <span
+                  key={t}
+                  className="rounded-full bg-[#2e4423] px-2 py-0.5 text-xs font-medium text-[#c9ecb2]"
+                >
+                  {t}
+                </span>
+              ))}
+            </p>
+          ) : null}
+          {target.note ? (
+            <p className="mt-2 rounded-lg bg-[#262626] px-2.5 py-1.5 text-xs text-zinc-300">
+              <span className="font-semibold text-zinc-100">Note: </span>
+              {target.note}
+            </p>
+          ) : null}
+        </div>
+
+        <div className="mt-3 border-t border-[#2b2b2b] pt-3">
+          {target.views == null ? (
+            <p className="text-[13px] text-zinc-500">Metrics not available yet</p>
+          ) : (
+            <p className="text-sm text-zinc-200">
+              <span className="font-display text-base font-bold text-zinc-100">
+                {target.views.toLocaleString()}
+              </span>{" "}
+              views
+            </p>
+          )}
+        </div>
+
+        <span className="mt-4 flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={onEdit}
+            className="min-h-10 flex-1 rounded-lg bg-[#a9dd8e] px-4 text-sm font-bold text-[#14240c]"
+          >
+            Edit
+          </button>
+          {target.externalUrl ? (
+            <a
+              href={target.externalUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="flex min-h-10 items-center rounded-lg border border-[#3a3a3a] px-4 text-sm font-semibold text-zinc-100 hover:bg-white/5"
+            >
+              Go to post
+            </a>
+          ) : null}
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-10 rounded-lg border border-[#3a3a3a] px-3 text-sm font-semibold text-zinc-100"
+          >
+            Close
+          </button>
+        </span>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Close preview"
+          className="absolute right-3 top-3 flex h-8 w-8 items-center justify-center rounded-lg text-zinc-300 hover:bg-white/5"
+        >
+          ✕
+        </button>
+      </div>
+    </div>
   );
 }
 

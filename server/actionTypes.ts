@@ -114,11 +114,15 @@ export interface Post {
   hashtags: string;
   mediaUrl: string;
   mediaBlobUrl: string | null;
+  /** The stored blob key, so the client can re-attach the same file when
+   * a sent post is edited as a copy (a re-post) instead of re-uploading. */
+  mediaBlobKey: string | null;
   mediaMime: string | null;
   mediaName: string | null;
   /** Custom YouTube thumbnail, when one was attached in the composer:
    * the Blob URL plus the file's type and name. Null when none. */
   thumbnailBlobUrl: string | null;
+  thumbnailBlobKey: string | null;
   thumbnailMime: string | null;
   thumbnailName: string | null;
   linkUrl: string;
