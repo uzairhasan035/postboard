@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { fileToBase64 } from "./lib/fileToBase64";
+import { uploadFileDirect } from "./lib/directUpload";
 import { api, readSessionToken, storeSessionToken, type ApiResponse } from "./api";
 import type { Actions } from "./lib/actionTypes";
 
@@ -5074,27 +5075,19 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const uploadMut = useMutation({
-    mutationFn: (args: { dataBase64: string; mimeType: string; filename: string }) =>
-      api.uploadMedia(args),
-    onError: (e) => setFormError(e instanceof Error ? e.message : "Upload failed."),
-  });
-
   async function handleFile(file: File) {
     setFormError("");
     setUploading(true);
     try {
-      const { dataBase64, mimeType } = await fileToBase64(file);
-      const res = await uploadMut.mutateAsync({
-        dataBase64,
-        mimeType: mimeType || file.type,
-        filename: file.name,
-      });
-      setMedia({ blobKey: res.blobKey, mime: mimeType || file.type, name: file.name, url: res.url });
+      // Straight to Blob storage: files sent through the actions API
+      // as base64 hit Vercel's ~4.5 MB serverless body limit, so any
+      // real video failed before it reached the server.
+      const res = await uploadFileDirect(file);
+      setMedia({ blobKey: res.blobKey, mime: file.type || "application/octet-stream", name: file.name, url: res.url });
       setMediaUrl("");
       setLibNoFile(false);
-    } catch {
-      // onError already surfaced the message
+    } catch (e) {
+      setFormError(e instanceof Error ? e.message : "Upload failed.");
     } finally {
       setUploading(false);
     }
@@ -5121,15 +5114,10 @@ export function App() {
     setFormError("");
     setUploadingThumb(true);
     try {
-      const { dataBase64, mimeType } = await fileToBase64(file);
-      const res = await uploadMut.mutateAsync({
-        dataBase64,
-        mimeType: mimeType || file.type,
-        filename: file.name,
-      });
-      setThumbnail({ blobKey: res.blobKey, mime: mimeType || file.type, name: file.name, url: res.url });
-    } catch {
-      // onError already surfaced the message
+      const res = await uploadFileDirect(file);
+      setThumbnail({ blobKey: res.blobKey, mime: file.type || "application/octet-stream", name: file.name, url: res.url });
+    } catch (e) {
+      setFormError(e instanceof Error ? e.message : "Upload failed.");
     } finally {
       setUploadingThumb(false);
     }
@@ -11433,7 +11421,6 @@ function LibraryView({
     },
     onError: (e) => setLibError(e instanceof Error ? e.message : "Could not add to the library."),
   });
-  const uploadMut = useMutation({ mutationFn: api.uploadMedia });
   const removeMut = useMutation({
     mutationFn: api.removeLibraryItem,
     onSuccess: invalidate,
@@ -11463,16 +11450,13 @@ function LibraryView({
     setLibError("");
     setAttaching(true);
     try {
-      const { dataBase64, mimeType } = await fileToBase64(file);
-      const up = await uploadMut.mutateAsync({
-        dataBase64,
-        mimeType: mimeType || file.type,
-        filename: file.name,
-      });
+      // Direct to Blob, like the composer: library videos are far over
+      // the serverless body limit for the base64 action path.
+      const up = await uploadFileDirect(file);
       attachMut.mutate({
         id: attachTarget.id,
         mediaBlobKey: up.blobKey,
-        mediaMime: mimeType || file.type,
+        mediaMime: file.type || "application/octet-stream",
         mediaName: file.name,
       });
     } catch (e) {
@@ -11507,15 +11491,10 @@ function LibraryView({
           setAdding(false);
           return;
         }
-        const { dataBase64, mimeType } = await fileToBase64(pendingFile);
-        const up = await uploadMut.mutateAsync({
-          dataBase64,
-          mimeType: mimeType || pendingFile.type,
-          filename: pendingFile.name,
-        });
+        const up = await uploadFileDirect(pendingFile);
         mediaArgs = {
           mediaBlobKey: up.blobKey,
-          mediaMime: mimeType || pendingFile.type,
+          mediaMime: pendingFile.type || "application/octet-stream",
           mediaName: pendingFile.name,
         };
       }

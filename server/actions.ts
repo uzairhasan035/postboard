@@ -57,6 +57,7 @@ import {
 import type { PlatformApp, RefreshResult } from "./actionTypes.js";
 import { dispatchPublish, publishDuePosts, settlePost } from "./publish.js";
 import { isBlobUrl, mediaProxyUrl, putMedia } from "./storage.js";
+import { generateClientTokenFromReadWriteToken } from "@vercel/blob/client";
 import {
   COLLECTIONS,
   PLATFORMS,
@@ -1293,6 +1294,41 @@ export const Actions: Record<string, ActionDef> = {
       const bytes = b64ToBytes(args.dataBase64);
       const stored = await putMedia(env, bytes, args.mimeType);
       return { blobKey: stored.blobKey, url: blobUrl(stored.url) };
+    },
+  }),
+
+  /** Mints a short-lived client token so the browser can upload a file
+   * straight to Blob storage (see client/src/lib/directUpload.ts).
+   * Files sent through uploadMedia travel as base64 JSON through this
+   * serverless function, and Vercel rejects request bodies over
+   * ~4.5 MB — a video never arrives. A direct upload has no such limit:
+   * the token constrains the browser to one pathname, video/image
+   * types and 200 MB, and expires after 15 minutes. */
+  requestBlobUpload: defineAction({
+    request: z.object({ ...authField,
+      filename: z.string().max(200),
+      mimeType: z.string().max(120),
+    }),
+    handler: async (db, args, env): Promise<{ pathname: string; token: string }> => {
+      const user = await requireUser(db, args.sessionToken);
+      void user;
+      const rwToken = (env.BLOB_READ_WRITE_TOKEN ?? "").trim();
+      if (!rwToken) {
+        throw new Error(
+          "Media uploads are not configured. Connect a Blob store to the Vercel project so BLOB_READ_WRITE_TOKEN is set (see README).",
+        );
+      }
+      const safeName =
+        args.filename.replace(/[^A-Za-z0-9._-]/g, "") || "media";
+      const pathname = `uploads/${Date.now()}-${Math.random().toString(36).slice(2, 10)}-${safeName}`;
+      const token = await generateClientTokenFromReadWriteToken({
+        token: rwToken,
+        pathname,
+        maximumSizeInBytes: 200_000_000,
+        allowedContentTypes: ["video/*", "image/*"],
+        validUntil: Date.now() + 15 * 60 * 1000,
+      });
+      return { pathname, token };
     },
   }),
 

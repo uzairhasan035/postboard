@@ -200,6 +200,7 @@ export interface Actions {
   updateChannel: Call<Ok>;
   removeChannel: Call<Ok>;
   uploadMedia: Call<{ blobKey: string; url: string | null }>;
+  requestBlobUpload: Call<{ pathname: string; token: string }>;
   addLibraryItem: Call<{ item: LibraryItem }>;
   attachLibraryMedia: Call<{ item: LibraryItem }>;
   removeLibraryItem: Call<Ok>;
