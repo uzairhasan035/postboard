@@ -363,7 +363,10 @@ async function downloadPostMedia(
 /** What Facebook says about a video's processing state, from
  * GET /{video-id}?fields=status. `ready` means the video is live on
  * the Page; `error` means Facebook's transcoder rejected the file
- * (the processing_phase error names the real cause); `processing`
+ * (the reason carries the richest detail available —
+ * processing_phase.errors first, otherwise the full raw status
+ * object, since the live re-posts came back with only phase.status
+ * "complete", which names no real cause); `processing`
  * means it is still being worked on; `unknown` means the check
  * itself could not get an answer (a hiccup reaching Facebook, or a
  * 404 while the video is still registering) — not a verdict on the
@@ -374,7 +377,7 @@ type FacebookVideoStatus =
   | { state: "error"; reason: string }
   | { state: "unknown" };
 
-async function checkFacebookVideoStatus(
+export async function checkFacebookVideoStatus(
   videoId: string,
   token: string,
 ): Promise<FacebookVideoStatus> {
@@ -414,12 +417,37 @@ async function checkFacebookVideoStatus(
   if (videoStatus === "ready") return { state: "ready" };
   if (videoStatus === "error") {
     const phase = status?.processing_phase;
-    const msg =
-      phase?.errors?.find((e) => typeof e?.message === "string")?.message ??
-      (typeof phase?.status === "string" ? phase.status : "");
+    const firstErrorMsg = phase?.errors?.find(
+      (e) => typeof e?.message === "string",
+    )?.message;
+    // The live re-posts came back with no usable message in
+    // processing_phase.errors — only phase.status "complete", which is
+    // not a real error. So when there is no errors[] message, dump
+    // the full raw status object instead: the real reason is hiding
+    // in there somewhere, and a cryptic single word tells nobody
+    // anything.
+    const detail =
+      typeof firstErrorMsg === "string" && firstErrorMsg.length > 0
+        ? firstErrorMsg
+        : JSON.stringify(status ?? {}).slice(0, 600);
+    // A top-level error object (if Meta returned one alongside the
+    // status) carries its own message/code — include it too.
+    const topError = (
+      json as { error?: { message?: unknown; code?: unknown } }
+    )?.error;
+    const topMsg =
+      typeof topError?.message === "string" ? topError.message : "";
+    const topCode =
+      typeof topError?.code === "number" ? topError.code : null;
+    const topDetail =
+      topMsg || topCode !== null
+        ? ` Facebook error${topCode !== null ? ` ${topCode}` : ""}${topMsg ? `: ${topMsg}` : ""}.`
+        : "";
+    // Avoid a doubled full stop when the detail itself ends in one.
+    const detailText = detail.endsWith(".") ? detail.slice(0, -1) : detail;
     return {
       state: "error",
-      reason: `Not posted: Facebook could not process the video${msg ? ` — ${String(msg).slice(0, 200)}` : ""}. The file may not meet Facebook's format requirements; re-export it as a standard MP4 (H.264 video, AAC stereo audio) and try again.`,
+      reason: `Not posted: Facebook could not process the video — ${detailText}.${topDetail} The file may not meet Facebook's format requirements; re-export it as a standard MP4 (H.264 video, AAC stereo audio) and try again.`,
     };
   }
   return { state: "processing" };
