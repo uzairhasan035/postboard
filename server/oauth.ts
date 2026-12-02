@@ -310,14 +310,21 @@ export async function refreshOAuthTokens(
     return tokenSetFrom(r.json, scopeStr);
   }
   if (platform === "facebook") {
-    const r = await httpGetJson(
-      `https://graph.facebook.com/v21.0/oauth/access_token?grant_type=fb_exchange_token&client_id=${encodeURIComponent(creds.clientId)}&client_secret=${encodeURIComponent(creds.clientSecret)}&fb_exchange_token=${encodeURIComponent(conn.accessToken)}`,
-    );
-    if (!r.ok)
-      throw new TokenDead(
-        `Facebook refused to refresh the sign-in (${tokenSetError(r.json)}).`,
-      );
-    return tokenSetFrom(r.json, scopeStr);
+    // Do NOT exchange the stored token: it is the Page access token,
+    // and fb_exchange_token only works on user tokens — calling it
+    // on a Page token fails, which used to break Facebook publishing
+    // as soon as the stored expiry arrived. A Page token derived
+    // from a long-lived user token does not expire, so there is
+    // nothing to renew: return the stored token unchanged, and
+    // freshAccessToken keeps the stored expiry as-is (expiresIn
+    // null). If the Page token itself is ever revoked, the next
+    // publish fails with code 190 and the channel needs a reconnect.
+    return {
+      accessToken: conn.accessToken,
+      refreshToken: conn.refreshToken,
+      expiresIn: null,
+      scope: conn.scope || scopeStr,
+    };
   }
   // YouTube (Google): refresh_token grant.
   if (!conn.refreshToken) {

@@ -78,7 +78,16 @@ type PublishOutcome =
        * whether thumbnails.set applied it, and why not when it didn't. */
       thumbnail?: { applied: boolean; reason?: string };
     }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string }
+  | {
+      /** The upload finished, but Facebook is still processing the
+       * video — it is NOT published yet. The video id is stored on
+       * the target so the 15-minute trigger can re-check its status
+       * instead of uploading again. */
+      ok: "processing";
+      videoId: string;
+      url: string;
+    };
 
 function captionFor(post: PostDoc, platform: string): string {
   try {
@@ -351,6 +360,71 @@ async function downloadPostMedia(
   }
 }
 
+/** What Facebook says about a video's processing state, from
+ * GET /{video-id}?fields=status. `ready` means the video is live on
+ * the Page; `error` means Facebook's transcoder rejected the file
+ * (the processing_phase error names the real cause); `processing`
+ * means it is still being worked on; `unknown` means the check
+ * itself could not get an answer (a hiccup reaching Facebook, or a
+ * 404 while the video is still registering) — not a verdict on the
+ * video, so the next re-check looks again. */
+type FacebookVideoStatus =
+  | { state: "ready" }
+  | { state: "processing" }
+  | { state: "error"; reason: string }
+  | { state: "unknown" };
+
+async function checkFacebookVideoStatus(
+  videoId: string,
+  token: string,
+): Promise<FacebookVideoStatus> {
+  let json: unknown;
+  try {
+    const res = await fetch(
+      `${FB_GRAPH}/${encodeURIComponent(videoId)}?fields=status`,
+      {
+        headers: { authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(20_000),
+      },
+    );
+    json = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      // An auth failure means the Page sign-in is dead — say so
+      // plainly. Anything else is treated as "not decided yet".
+      const code = (json as { error?: { code?: unknown } })?.error?.code;
+      if (code === 190 || code === 102) {
+        return { state: "error", reason: facebookErrorReason(json) };
+      }
+      return { state: "unknown" };
+    }
+  } catch {
+    return { state: "unknown" };
+  }
+  const status = (json as { status?: unknown })?.status as
+    | {
+        video_status?: unknown;
+        processing_phase?: {
+          status?: unknown;
+          errors?: { message?: unknown }[];
+        };
+      }
+    | undefined;
+  const videoStatus =
+    typeof status?.video_status === "string" ? status.video_status : "";
+  if (videoStatus === "ready") return { state: "ready" };
+  if (videoStatus === "error") {
+    const phase = status?.processing_phase;
+    const msg =
+      phase?.errors?.find((e) => typeof e?.message === "string")?.message ??
+      (typeof phase?.status === "string" ? phase.status : "");
+    return {
+      state: "error",
+      reason: `Not posted: Facebook could not process the video${msg ? ` — ${String(msg).slice(0, 200)}` : ""}. The file may not meet Facebook's format requirements; re-export it as a standard MP4 (H.264 video, AAC stereo audio) and try again.`,
+    };
+  }
+  return { state: "processing" };
+}
+
 /**
  * Publishes a video to the Page with Meta's documented chunked upload on
  * the /{page-id}/videos edge, all on graph.facebook.com.
@@ -486,9 +560,12 @@ async function publishFacebookVideo(
   }
 
   // Finish: title + description; Meta publishes the video.
+  // published=true is explicit: without it a video can finish
+  // uploading and sit unpublished.
   const finishParams = new URLSearchParams({
     upload_phase: "finish",
     upload_session_id: sessionId,
+    published: "true",
   });
   if (post.title?.trim()) {
     finishParams.set("title", post.title.trim().slice(0, 255));
@@ -535,7 +612,85 @@ async function publishFacebookVideo(
         "Not posted: Facebook accepted the video upload but returned no video id. Check the Page — the video may still appear once processed.",
     };
   }
-  return { ok: true, url: `https://www.facebook.com/${publishedId}` };
+  // Finish only means the bytes arrived — Facebook still has to
+  // transcode the video, and a file it can't process never appears
+  // on the Page even though the upload "succeeded". That is what
+  // happened to both test videos: they got video ids, finished, and
+  // were never seen on the Page because the transcoder rejected the
+  // files (mono 24 kHz audio, 8-second keyframe gaps, moov at the
+  // end). So poll the video's status: ready means it really
+  // published; error means the transcoder rejected it, and the real
+  // cause belongs on the target. If it is still processing when the
+  // window ends, do NOT call it published — return "processing" and
+  // the target keeps the video id for the 15-minute trigger to
+  // re-check instead of uploading again.
+  const pollAttempts = 6;
+  const pollDelayMs = 12_000;
+  for (let attempt = 0; attempt < pollAttempts; attempt++) {
+    if (attempt > 0) {
+      await new Promise((r) => setTimeout(r, pollDelayMs));
+    }
+    const st = await checkFacebookVideoStatus(publishedId, token);
+    if (st.state === "ready") {
+      return { ok: true, url: `https://www.facebook.com/${publishedId}` };
+    }
+    if (st.state === "error") {
+      return { ok: false, reason: st.reason };
+    }
+    // "processing", or "unknown" (a hiccup reaching Facebook) —
+    // wait for the next attempt.
+  }
+  return {
+    ok: "processing",
+    videoId: publishedId,
+    url: `https://www.facebook.com/${publishedId}`,
+  };
+}
+
+/**
+ * Re-checks a Facebook video whose upload finished but whose
+ * processing was still pending. Returns ready (the video is live on
+ * the Page), error (Facebook rejected it while processing — the real
+ * cause), or processing (still working on it — the target stays in
+ * "publishing" and the next 15-minute tick looks again). Never
+ * re-uploads: the bytes are already on Facebook's servers.
+ */
+async function recheckFacebookVideoTarget(
+  db: Db,
+  target: PostTargetDoc,
+  env: PostBoardEnv,
+): Promise<
+  | { ok: true; url: string }
+  | { ok: false; reason: string }
+  | { ok: "processing" }
+> {
+  const videoId = target.facebookVideoId;
+  if (!videoId) return { ok: "processing" };
+  const conn = await getConnection(db, target.channelId);
+  if (!conn || !conn.accountId) {
+    return {
+      ok: false,
+      reason:
+        "Not posted: this Facebook channel has no verified sign-in in PostBoard — connect it from the Channels page first.",
+    };
+  }
+  let token: string;
+  try {
+    token = (await freshAccessToken(db, conn)).token;
+  } catch (e) {
+    return {
+      ok: false,
+      reason: `Not posted: the Facebook sign-in for this channel couldn't be verified (${e instanceof Error ? e.message : "unknown error"}). Reconnect the channel from the Channels page.`,
+    };
+  }
+  const st = await checkFacebookVideoStatus(videoId, token);
+  if (st.state === "ready") {
+    return { ok: true, url: `https://www.facebook.com/${videoId}` };
+  }
+  if (st.state === "error") {
+    return { ok: false, reason: st.reason };
+  }
+  return { ok: "processing" };
 }
 
 /**
@@ -666,12 +821,41 @@ export async function dispatchPublish(
   const post = postSnap.exists ? (postSnap.data() as PostDoc) : null;
   for (const t of active) {
     const ref = db.collection(COLLECTIONS.postTargets).doc(String(t.id));
+    // A Facebook video whose upload finished but whose processing
+    // was still pending: re-check its status instead of uploading
+    // it again — the bytes are already on Facebook's servers.
+    if (
+      t.platform === "facebook" &&
+      t.status === "publishing" &&
+      t.facebookVideoId
+    ) {
+      const re = await recheckFacebookVideoTarget(db, t, env);
+      if (re.ok === true) {
+        await ref.update({
+          status: "published",
+          externalUrl: re.url,
+          facebookVideoId: null,
+          error: null,
+          publishedAt: Timestamp.now(),
+        });
+      } else if (re.ok === false) {
+        await ref.update({
+          status: "failed",
+          error: re.reason,
+          facebookVideoId: null,
+          publishedAt: null,
+        });
+      }
+      // Still processing: leave the target in "publishing" with the
+      // video id — the next 15-minute tick re-checks it.
+      continue;
+    }
     if ((t.platform === "youtube" || t.platform === "facebook") && post) {
       const outcome =
         t.platform === "youtube"
           ? await publishToYouTube(db, post, t, env)
           : await publishToFacebook(db, post, t, env);
-      if (outcome.ok) {
+      if (outcome.ok === true) {
         // The post result states plainly whether the custom thumbnail
         // went on: a failure is written onto the target's note, where
         // the Sent card shows it, so a published video never silently
@@ -689,12 +873,27 @@ export async function dispatchPublish(
           error: null,
           note,
           publishedAt: Timestamp.now(),
+          facebookVideoId: null,
+        });
+      } else if (outcome.ok === "processing") {
+        // The upload finished but Facebook is still processing the
+        // video: keep the target in "publishing" with the video id
+        // stored, so the 15-minute trigger re-checks its status
+        // instead of uploading again. The post stays "publishing"
+        // until the video is ready or rejected.
+        await ref.update({
+          status: "publishing",
+          externalUrl: outcome.url,
+          facebookVideoId: outcome.videoId,
+          error: null,
+          publishedAt: null,
         });
       } else {
         await ref.update({
           status: "failed",
           error: outcome.reason,
           publishedAt: null,
+          facebookVideoId: null,
         });
       }
       continue;
@@ -758,6 +957,35 @@ export async function publishDuePosts(
     await dispatchPublish(db, p.id, env);
     dispatched++;
   }
+  // Videos whose upload finished but whose processing was still
+  // pending: re-check their status on every tick instead of
+  // re-uploading. A status check is a single cheap GET, so unlike
+  // the stuck branch below it does not wait 30 minutes — the video
+  // is usually ready (or rejected, with the real cause) within a
+  // tick or two of finishing.
+  const rechecked = new Set<number>();
+  const recheckSnap = await db
+    .collection(COLLECTIONS.posts)
+    .where("status", "==", "publishing")
+    .limit(20)
+    .get();
+  for (const docSnap of recheckSnap.docs) {
+    const p = docSnap.data() as PostDoc;
+    const targets = await targetsOfPost(db, p.id);
+    if (
+      !targets.some(
+        (t) =>
+          t.platform === "facebook" &&
+          t.status === "publishing" &&
+          t.facebookVideoId,
+      )
+    ) {
+      continue;
+    }
+    await dispatchPublish(db, p.id, env);
+    rechecked.add(p.id);
+    dispatched++;
+  }
   const stuckSnap = await db
     .collection(COLLECTIONS.posts)
     .where("status", "==", "publishing")
@@ -765,6 +993,7 @@ export async function publishDuePosts(
     .get();
   for (const docSnap of stuckSnap.docs) {
     const p = docSnap.data() as PostDoc;
+    if (rechecked.has(p.id)) continue;
     const updatedAt = toDate(p.updatedAt);
     if (!updatedAt || now.getTime() - updatedAt.getTime() < 30 * 60_000) continue;
     const targets = await targetsOfPost(db, p.id);

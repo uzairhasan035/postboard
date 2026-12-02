@@ -142,6 +142,12 @@ export interface PostTargetDoc {
   note: string | null;
   error: string | null;
   publishedAt: Timestamp | null;
+  /** Facebook video id for a video whose upload finished but whose
+   * processing was still pending. While set, the 15-minute trigger
+   * re-checks the video's status instead of uploading again; cleared
+   * as soon as the target settles (published or failed). Only ever
+   * set on Facebook video targets. */
+  facebookVideoId?: string | null;
 }
 
 /**
