@@ -359,10 +359,14 @@ async function downloadPostMedia(
  * and Meta's Video API overview marks that host deprecated for video
  * uploads — Facebook refused the file with error 351 ("There was a
  * problem with your video file"). The chunked flow is: start (declares
- * the byte count; Meta returns a session id and the byte window it
- * wants), transfer (the bytes go up in the windows Meta asks for, as
- * video_file_chunk parts), finish (title + description; Meta publishes
- * the video and returns its ids). The Page token is used throughout,
+ * the byte count; Meta returns the upload session id, the byte window
+ * it wants, AND the video id — the start phase is where the video id
+ * is handed out), transfer (the bytes go up in the windows Meta asks
+ * for, as video_file_chunk parts), finish (title + description; Meta
+ * publishes the video and returns only success — no id). So the video
+ * id must be captured from the start response and carried through to
+ * the end; looking for it in the finish response fails even when the
+ * upload itself worked. The Page token is used throughout,
  * exactly as the photo path already does. Any phase that fails returns
  * Facebook's real error — never a fake "published".
  *
@@ -404,6 +408,7 @@ async function publishFacebookVideo(
   });
   const startJson = (await startRes.json().catch(() => ({}))) as {
     upload_session_id?: unknown;
+    video_id?: unknown;
     start_offset?: unknown;
     end_offset?: unknown;
   };
@@ -412,6 +417,15 @@ async function publishFacebookVideo(
       ? startJson.upload_session_id
       : typeof startJson.upload_session_id === "number"
         ? String(startJson.upload_session_id)
+        : null;
+  // The start phase is the only phase that returns the video id —
+  // finish only reports success. Keep it from here through transfer
+  // and finish; without it a successful upload has no id to report.
+  const startVideoId =
+    typeof startJson.video_id === "string"
+      ? startJson.video_id
+      : typeof startJson.video_id === "number"
+        ? String(startJson.video_id)
         : null;
   if (!startRes.ok || !sessionId) {
     return { ok: false, reason: facebookErrorReason(startJson) };
@@ -500,6 +514,10 @@ async function publishFacebookVideo(
   if (!finishRes.ok || finishJson.success === false) {
     return { ok: false, reason: facebookErrorReason(finishJson) };
   }
+  // Finish reports success only — the video id lives in the start
+  // response. Prefer an id finish itself carries, if it ever does,
+  // then the start-phase id. If neither phase gave one, fail honestly
+  // rather than inventing an id; the video may still be on the Page.
   const publishedId =
     typeof finishJson.post_id === "string"
       ? finishJson.post_id
@@ -509,7 +527,7 @@ async function publishFacebookVideo(
           ? String(finishJson.post_id)
           : typeof finishJson.video_id === "number"
             ? String(finishJson.video_id)
-            : null;
+            : startVideoId;
   if (!publishedId) {
     return {
       ok: false,
