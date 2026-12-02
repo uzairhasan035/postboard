@@ -293,6 +293,12 @@ async function publishToYouTube(
 /* ---------------- Facebook ---------------- */
 
 const FB_GRAPH = "https://graph.facebook.com/v26.0";
+// Fallback host for the video status poll ONLY — the old feed-video
+// flow proved `fields=status` on v21.0 returns real statuses, and
+// v21.0 stays supported until 21 January 2027. Nothing else uses
+// this: feed, photos and video_reels stay on v26.0, which is the
+// version Meta's Reels guide examples use.
+const FB_GRAPH_V21 = "https://graph.facebook.com/v21.0";
 
 /**
  * Turns a Graph API error body into plain words. Code 190 / 102 means
@@ -362,8 +368,10 @@ async function downloadPostMedia(
   }
 }
 
-/** What Facebook says about a video's processing state, from
- * GET /{video-id}?fields=status,published. `ready` means the video
+/** What Facebook says about a video's processing state, from the
+ * status poll in checkFacebookVideoStatus (a `fields=status` GET
+ * against the video's id — see that function for which id form and
+ * version it tries, and why). `ready` means the video
  * is live on the Page — video_status "ready", the publishing phase
  * reporting publish_status "published", or the top-level `published`
  * flag being true (the flag alone never outranks an in-progress
@@ -456,6 +464,7 @@ export async function waitForFacebookVideoReady(
   token: string,
   attempts = 10,
   delayMs = 12_000,
+  pageId?: string,
 ): Promise<
   | { state: "ready" }
   | { state: "timeout"; detail?: string }
@@ -466,7 +475,7 @@ export async function waitForFacebookVideoReady(
     if (attempt > 0) {
       await new Promise((r) => setTimeout(r, delayMs));
     }
-    const st = await checkFacebookVideoStatus(videoId, token);
+    const st = await checkFacebookVideoStatus(videoId, token, pageId);
     if (st.state === "ready") return { state: "ready" };
     if (st.state === "error") return { state: "error", reason: st.reason };
     lastDetail = st.detail;
@@ -477,51 +486,112 @@ export async function waitForFacebookVideoReady(
 export async function checkFacebookVideoStatus(
   videoId: string,
   token: string,
+  pageId?: string,
 ): Promise<FacebookVideoStatus> {
+  // The deciding GET, tried as a chain of candidate reads — the
+  // first one that returns a body carrying a `status` object wins.
+  //
+  // Why a chain: the previous poll asked for
+  // `GET /v26.0/{video-id}?fields=status,published` and every call
+  // failed with HTTP 400, Facebook error 12 — "(#12) singular
+  // statuses API is deprecated for versions v2.4 and higher" — and
+  // the fallback `fields=status` alone failed the same way. That
+  // error is about the OBJECT, not the fields: error 12 in its
+  // "singular statuses" form means Meta resolved the id as a
+  // status-update (post) object, and bare-ID reads of post-like
+  // objects have been deprecated since v2.4 — the documented fix is
+  // the composite `{owner-id}_{object-id}` form. A Reel is a Page
+  // post as well as a video, so the video_id the video_reels flow
+  // returns reads as a post-like id; the old feed-video flow's bare
+  // ids were Video nodes, which is why the same `fields=status`
+  // poll worked for them on v21.0. (A third-party changelog also
+  // records Reels reads failing with exactly this error 12.)
+  // The `status` field itself is NOT the problem: Meta's Reels
+  // Publishing guide documents `GET /v26.0/{video-id}?fields=status`
+  // as the status check, and the v26.0 changelog lists no removal
+  // of it — so the deciding GET asks for `fields=status` only
+  // (the `published` field is dropped: Meta's Video reference does
+  // not list it, and it adds nothing the status object doesn't
+  // already say).
+  //
+  // Candidates, in order:
+  //  1. composite id on v26.0 — the canonical error-12 fix;
+  //  2. bare video id on v26.0 — Meta's documented Reels status call;
+  //  3. bare video id on v21.0 — the old flow's proven combination
+  //     (v21.0 stays supported until 21 January 2027).
+  // A 190/102 anywhere is a token problem and fails terminally at
+  // once. Any other failure moves to the next candidate. If none
+  // returns a status object, the result is `unknown` with the detail
+  // naming EVERY attempt's error — a failed GET must never again
+  // read as silent "still processing".
+  const candidates: { label: string; url: string; id: string }[] = [];
+  if (pageId) {
+    const compositeId = `${pageId}_${videoId}`;
+    candidates.push({
+      label: `composite id ${compositeId} on v26.0`,
+      url: `${FB_GRAPH}/${encodeURIComponent(compositeId)}?fields=status`,
+      id: compositeId,
+    });
+  }
+  candidates.push({
+    label: `video id ${videoId} on v26.0`,
+    url: `${FB_GRAPH}/${encodeURIComponent(videoId)}?fields=status`,
+    id: videoId,
+  });
+  candidates.push({
+    label: `video id ${videoId} on v21.0`,
+    url: `${FB_GRAPH_V21}/${encodeURIComponent(videoId)}?fields=status`,
+    id: videoId,
+  });
+  const failures: string[] = [];
   let json: unknown;
-  try {
-    const res = await fetch(
-      `${FB_GRAPH}/${encodeURIComponent(videoId)}?fields=status,published`,
-      {
+  // The id form that produced the accepted status body — the
+  // copyright enrichment below reads the same object, so it uses
+  // this id instead of guessing.
+  let statusId = videoId;
+  for (const candidate of candidates) {
+    let res: Response;
+    try {
+      res = await fetch(candidate.url, {
         headers: { authorization: `Bearer ${token}` },
         signal: AbortSignal.timeout(20_000),
-      },
-    );
-    json = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const code = (json as { error?: { code?: unknown } })?.error?.code;
-      if (code === 190 || code === 102) {
-        return { state: "error", reason: facebookErrorReason(json) };
-      }
-      // The deciding GET must never be wedged by a field name: if
-      // `published` is not a field Meta accepts on a video, this
-      // request fails with error 100 — retry once with
-      // `fields=status` alone, which the old flow proved returns
-      // real statuses.
-      const retry = await fetch(
-        `${FB_GRAPH}/${encodeURIComponent(videoId)}?fields=status`,
-        {
-          headers: { authorization: `Bearer ${token}` },
-          signal: AbortSignal.timeout(20_000),
-        },
+      });
+    } catch (e) {
+      failures.push(
+        `${candidate.label}: could not reach Facebook (${e instanceof Error ? e.message : "request failed"})`,
       );
-      json = await retry.json().catch(() => ({}));
-      if (!retry.ok) {
-        const retryCode = (json as { error?: { code?: unknown } })?.error
-          ?.code;
-        if (retryCode === 190 || retryCode === 102) {
-          return { state: "error", reason: facebookErrorReason(json) };
-        }
-        return {
-          state: "unknown",
-          detail: statusGetDetail(retry.status, json),
-        };
-      }
+      continue;
     }
-  } catch (e) {
+    const body = (await res.json().catch(() => ({}))) as unknown;
+    if (!res.ok) {
+      const code = (body as { error?: { code?: unknown } })?.error?.code;
+      if (code === 190 || code === 102) {
+        return { state: "error", reason: facebookErrorReason(body) };
+      }
+      failures.push(
+        `${candidate.label}: ${statusGetDetail(res.status, body)}`,
+      );
+      continue;
+    }
+    // Only a body carrying the status object counts as a status
+    // read. A composite id can resolve to the Reel's Post instead
+    // of its Video — a Post has `is_published` but no `status`
+    // field, and no transcode state, so accepting it would turn
+    // "published post, video still processing" into a fake ready.
+    // That answer is not usable: try the next form.
+    const statusObj = (body as { status?: unknown })?.status;
+    if (!statusObj || typeof statusObj !== "object") {
+      failures.push(`${candidate.label}: answered without a status object`);
+      continue;
+    }
+    json = body;
+    statusId = candidate.id;
+    break;
+  }
+  if (json === undefined) {
     return {
       state: "unknown",
-      detail: `The status check could not reach Facebook (${e instanceof Error ? e.message : "request failed"}).`,
+      detail: `The status check failed — ${failures.join("; ")}.`,
     };
   }
   const status = (json as { status?: unknown })?.status as
@@ -592,7 +662,7 @@ export async function checkFacebookVideoStatus(
     // the verdict too — include it when present. It is read on its
     // own best-effort GET (see fetchCopyrightInfo), never inside
     // the deciding poll.
-    const copyright = await fetchCopyrightInfo(videoId, token);
+    const copyright = await fetchCopyrightInfo(statusId, token);
     const copyrightText =
       copyright !== undefined && copyright !== null
         ? ` Copyright check: ${JSON.stringify(copyright).slice(0, 300)}.`
@@ -756,7 +826,13 @@ export async function publishFacebookVideo(
   // the 15-minute re-check still guard the outcome, and bailing
   // here would strand the video with no finish step at all (the
   // re-check path only re-reads status, it never finishes).
-  const preFinish = await waitForFacebookVideoReady(startVideoId, token);
+  const preFinish = await waitForFacebookVideoReady(
+    startVideoId,
+    token,
+    10,
+    12_000,
+    pageId,
+  );
   if (preFinish.state === "error") {
     return { ok: false, reason: preFinish.reason };
   }
@@ -833,6 +909,7 @@ export async function publishFacebookVideo(
     token,
     6,
     12_000,
+    pageId,
   );
   if (postFinish.state === "ready") {
     return { ok: true, url: `https://www.facebook.com/${publishedId}` };
@@ -884,7 +961,7 @@ async function recheckFacebookVideoTarget(
       reason: `Not posted: the Facebook sign-in for this channel couldn't be verified (${e instanceof Error ? e.message : "unknown error"}). Reconnect the channel from the Channels page.`,
     };
   }
-  const st = await checkFacebookVideoStatus(videoId, token);
+  const st = await checkFacebookVideoStatus(videoId, token, conn.accountId);
   if (st.state === "ready") {
     return { ok: true, url: `https://www.facebook.com/${videoId}` };
   }
