@@ -3244,7 +3244,7 @@ const PLATFORM_SETUP: Record<string, PlatformSetupInfo> = {
       "Open Facebook Login → Settings and paste the exact Return address below into “Valid OAuth redirect URIs”, then Save.",
       "Open Settings → Basic and copy the App ID and App Secret into the boxes below, then Save here.",
     ],
-    note: "While the Meta app is in Development mode, only people with a role in the app (Admin / Developer / Tester) can sign in. Posting to a Page also needs Meta's App Review for the pages_manage_posts permission — the sign-in itself works before that; Page posting unlocks once Meta approves it.",
+    note: "While the Meta app is in Development mode, only people with a role in the app (Admin / Developer / Tester) can sign in — and for those people, posting to their own Page works without App Review; App Review for pages_manage_posts is only needed if people with no role in the app need to connect and post.",
   },
   instagram: {
     consoleName: "Meta for Developers",
@@ -3417,17 +3417,14 @@ function useConnectionRefresh(onReconnect?: (ch: Channel) => void) {
 function PlatformOAuthPanel({
   tile,
   channel,
-  onDone,
 }: {
   tile: (typeof CONNECT_TILES)[number];
   channel?: Channel | null;
-  onDone: () => void;
 }) {
   const queryClient = useQueryClient();
   const platform = CONNECT_SUPPORTED[tile.key];
   const setup = PLATFORM_SETUP[tile.key];
   const appsQ = useQuery({ queryKey: ["platform-apps"], queryFn: () => api.getPlatformApps({}) });
-  const dashQ = useQuery({ queryKey: ["dashboard"], queryFn: () => api.getDashboard({}) });
   const appInfo = appsQ.data?.apps.find((a) => a.platform === platform) ?? null;
   const configured = !!appInfo?.configured;
   const [clientIdInput, setClientIdInput] = useState("");
@@ -3436,41 +3433,24 @@ function PlatformOAuthPanel({
   const [saveError, setSaveError] = useState("");
   const [saving, setSaving] = useState(false);
   const [editApp, setEditApp] = useState(false);
-  const [phase, setPhase] = useState<"idle" | "starting" | "waiting" | "done" | "timeout">("idle");
+  // Only two phases now: idle, and starting while the sign-in URL is
+  // being built. There is no "waiting" phase — the sign-in is a
+  // full-page navigation (see startConnect), so this panel is gone by
+  // the time the platform answers, and nothing here may ever report a
+  // connection as done on its own. The only "Connected" the user sees
+  // after a sign-in comes from the server: /api/oauth/callback only
+  // redirects back with ?connected=… after completeOAuth has stored
+  // the fresh tokens and updated the verification time.
+  const [phase, setPhase] = useState<"idle" | "starting">("idle");
   const [startError, setStartError] = useState("");
-  const [fallbackUrl, setFallbackUrl] = useState("");
+  // Shown only if the navigation to the platform never happens — a
+  // plain link the user can tap, never a popup.
+  const [manualUrl, setManualUrl] = useState("");
   const [copied, setCopied] = useState(false);
-  const startedWith = useRef<Set<number>>(new Set());
 
   useEffect(() => {
     if (appInfo?.clientId) setClientIdInput(appInfo.clientId);
   }, [appInfo?.clientId]);
-
-  // While waiting for the platform sign-in (in the other tab), watch the
-  // dashboard: the channel counts as connected only when the server says
-  // the platform verified it.
-  useEffect(() => {
-    if (phase !== "waiting") return;
-    const startedAt = Date.now();
-    const iv = window.setInterval(() => {
-      void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
-      if (Date.now() - startedAt > 4 * 60_000) {
-        window.clearInterval(iv);
-        setPhase("timeout");
-      }
-    }, 3000);
-    return () => window.clearInterval(iv);
-  }, [phase, queryClient]);
-
-  const channelsNow = dashQ.data?.channels ?? [];
-  const targetNow = channel ? channelsNow.find((c) => c.id === channel.id) ?? null : null;
-  const newConnected = channelsNow.find(
-    (c) => c.platform === platform && c.oauthConnected && !startedWith.current.has(c.id),
-  );
-  const isDone = phase === "waiting" && (!!targetNow?.oauthConnected || !!newConnected);
-  useEffect(() => {
-    if (isDone) setPhase("done");
-  }, [isDone]);
 
   if (!platform || !setup) {
     return (
@@ -3526,11 +3506,7 @@ function PlatformOAuthPanel({
 
   const startConnect = async () => {
     setStartError("");
-    setFallbackUrl("");
-    startedWith.current = new Set(
-      (dashQ.data?.channels ?? []).filter((c) => c.oauthConnected).map((c) => c.id),
-    );
-    const win = window.open("about:blank", "_blank");
+    setManualUrl("");
     setPhase("starting");
     try {
       const r = await api.startChannelOAuth({
@@ -3539,22 +3515,36 @@ function PlatformOAuthPanel({
         groupId: null,
         redirectUri: oauthRedirectUri(),
       });
-      if (win) {
-        win.location.href = r.authorizeUrl;
-      } else {
-        setFallbackUrl(r.authorizeUrl);
-      }
-      setPhase("waiting");
+      // Full-page navigation to the platform's sign-in, never a popup:
+      // window.open is treated as a popup request even from a tap on
+      // several browsers, and a blocked popup fails silently — no tab
+      // opens and nothing tells the user. (Same fix as the Google
+      // sign-in, which moved from window.open to location.assign.)
+      // Remember where to come back to, so the return lands on the
+      // page the user started from and the new verification time is
+      // visible there.
+      try {
+        window.sessionStorage.setItem(
+          "postboard-oauth-return",
+          window.location.hash || "#/channels",
+        );
+      } catch { /* returning to Home is fine if storage is unavailable */ }
+      window.location.assign(r.authorizeUrl);
+      // Safety net only: navigation unloads this page, so this timer
+      // can only fire if the navigation never happened. Then the user
+      // gets a plain link to tap instead of a silent dead end — and
+      // the panel stays honest: nothing is reported connected.
+      window.setTimeout(() => {
+        setManualUrl(r.authorizeUrl);
+        setPhase("idle");
+        setStartError(
+          `The ${tile.name} sign-in didn't open on its own. Tap the link below to open it — nothing is connected yet.`,
+        );
+      }, 20_000);
     } catch (e) {
-      if (win) win.close();
       setPhase("idle");
       setStartError(e instanceof Error ? e.message : "Could not start the sign-in.");
     }
-  };
-
-  const checkNow = async () => {
-    await queryClient.invalidateQueries({ queryKey: ["dashboard"] });
-    if (phase === "timeout") setPhase("waiting");
   };
 
   const redirectUri = oauthRedirectUri();
@@ -3651,59 +3641,36 @@ function PlatformOAuthPanel({
             ) : null}
           </div>
         </div>
-      ) : phase === "done" ? (
-        <div className="rounded-xl border border-[#2f4a24] bg-[#1a2613] p-4">
-          <p className="text-sm font-bold text-[#cdeeb4]">
-            Connected — {(targetNow ?? newConnected)?.displayName || tile.name} is signed in and verified with {tile.name}.
-          </p>
-          <p className="mt-1 text-sm text-zinc-300">The channel now shows its real name and picture from {tile.name}, and posts to it can publish.</p>
-          <button type="button" onClick={onDone} className="mt-3 min-h-10 rounded-lg bg-[#a9dd8e] px-4 text-sm font-bold text-[#14240c]">
-            Done
-          </button>
-        </div>
       ) : (
         <div>
           <p className="text-sm leading-relaxed text-zinc-400">
             You&apos;ll sign in on {tile.name} itself and approve PostBoard — PostBoard never sees your password. When {tile.name} confirms, the channel is added with its real name and picture from {tile.name}.
           </p>
           {startError ? <p role="alert" className="mt-2 text-sm font-medium text-red-400">{startError}</p> : null}
-          {phase === "waiting" || phase === "starting" ? (
+          {phase === "starting" ? (
             <div className="mt-4 rounded-xl border border-[#2b2b2b] bg-[#191919] p-4">
-              <p className="text-sm font-semibold text-zinc-100">Waiting for {tile.name}…</p>
+              <p className="text-sm font-semibold text-zinc-100">Taking you to {tile.name}…</p>
               <p className="mt-1 text-sm leading-relaxed text-zinc-400">
-                Finish the sign-in in the {tile.name} tab that opened, then come back here — this updates on its own when {tile.name} confirms.
+                The sign-in opens in this tab — approve PostBoard there and you&apos;ll come straight back here. Nothing is connected until {tile.name} confirms it.
               </p>
-              {fallbackUrl ? (
-                <p className="mt-2 text-sm">
-                  The tab didn&apos;t open?{" "}
-                  <a href={fallbackUrl} target="_blank" rel="noreferrer" className="font-semibold text-[#a9dd8e] hover:underline">
-                    Open the {tile.name} sign-in →
-                  </a>
-                </p>
-              ) : null}
-              <button type="button" onClick={() => void checkNow()} className="mt-3 min-h-9 rounded-lg border border-[#3a3a3a] px-3.5 text-sm font-semibold text-zinc-100 hover:bg-white/5">
-                Check now
-              </button>
             </div>
           ) : (
-            <>
-              {phase === "timeout" ? (
-                <p className="mt-3 text-sm text-[#e8a13a]">Still no confirmation from {tile.name}. If you finished signing in, tap Check now; otherwise start again.</p>
-              ) : null}
-              <button
-                type="button"
-                onClick={() => void startConnect()}
-                className="mt-4 min-h-11 rounded-lg bg-[#a9dd8e] px-5 text-sm font-bold text-[#14240c] hover:bg-[#b9e79e]"
-              >
-                {channel?.oauthConnected ? `Reconnect with ${tile.name}` : `Connect with ${tile.name}`}
-              </button>
-              {phase === "timeout" ? (
-                <button type="button" onClick={() => void checkNow()} className="ml-2 min-h-11 rounded-lg border border-[#3a3a3a] px-4 text-sm font-semibold text-zinc-100 hover:bg-white/5">
-                  Check now
-                </button>
-              ) : null}
-            </>
+            <button
+              type="button"
+              onClick={() => void startConnect()}
+              className="mt-4 min-h-11 rounded-lg bg-[#a9dd8e] px-5 text-sm font-bold text-[#14240c] hover:bg-[#b9e79e]"
+            >
+              {channel?.oauthConnected ? `Reconnect with ${tile.name}` : `Connect with ${tile.name}`}
+            </button>
           )}
+          {manualUrl ? (
+            <p className="mt-3 text-sm">
+              The sign-in didn&apos;t open on its own?{" "}
+              <a href={manualUrl} className="font-semibold text-[#a9dd8e] hover:underline">
+                Open the {tile.name} sign-in →
+              </a>
+            </p>
+          ) : null}
           <p className="mt-3 text-xs text-zinc-500">
             App saved ✓ — sign-in uses your {tile.name} app ({appInfo?.clientId ? `ID …${appInfo.clientId.slice(-6)}` : ""}).
           </p>
@@ -3796,7 +3763,7 @@ function ConnectChannelModal({
               </div>
             </div>
             {CONNECT_OAUTH_ENABLED[connectTile.key] ? (
-              <PlatformOAuthPanel tile={connectTile} channel={effectiveTarget} onDone={onClose} />
+              <PlatformOAuthPanel tile={connectTile} channel={effectiveTarget} />
             ) : (
               <LegacyChannelNameForm tile={connectTile} onDone={onClose} />
             )}
@@ -5150,9 +5117,16 @@ export function App() {
     if (!code && !oauthError && !connectedPlatform && !connectError) return;
     oauthHandled.current = true;
     try {
-      // Drop the OAuth query params but keep the route hash, so the page
-      // the user was on survives the round trip (and a later refresh).
-      window.history.replaceState({}, "", window.location.pathname + window.location.hash);
+      // Drop the OAuth query params and go back to the page the sign-in
+      // was started from (saved in session storage before the full-page
+      // navigation away), so the user lands where the fresh verification
+      // shows. Fall back to whatever route hash survived the round trip.
+      let ret = "";
+      try {
+        ret = window.sessionStorage.getItem("postboard-oauth-return") ?? "";
+        window.sessionStorage.removeItem("postboard-oauth-return");
+      } catch { /* storage unavailable — keep the current hash */ }
+      window.history.replaceState({}, "", window.location.pathname + (ret || window.location.hash));
     } catch { /* address bar cleanup is best-effort */ }
     if (connectError) {
       setOauthNotice({ kind: "error", text: connectError });
