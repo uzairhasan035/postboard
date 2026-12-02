@@ -365,6 +365,17 @@ async function downloadPostMedia(
  * the video and returns its ids). The Page token is used throughout,
  * exactly as the photo path already does. Any phase that fails returns
  * Facebook's real error — never a fake "published".
+ *
+ * All three phases post to the SAME edge, /{page-id}/videos, and
+ * transfer and finish carry upload_session_id as a parameter — that is
+ * the flow Meta's Page Videos reference documents (upload_session_id
+ * is listed as a parameter of the videos edge, beside upload_phase,
+ * video_file_chunk, start_offset and file_size). An earlier version
+ * posted transfer and finish to /{upload-session-id} as a node URL —
+ * the session-node form belongs to the Marketing API ad-video flow,
+ * not the Page videos edge — and Facebook refused those calls with
+ * error 100 "(#100) The parameter target is required". Do not move
+ * transfer/finish back to the session-node URL.
  */
 async function publishFacebookVideo(
   pageId: string,
@@ -425,13 +436,14 @@ async function publishFacebookVideo(
     const chunk = media.bytes.slice(startOffset, end);
     const form = new FormData();
     form.append("upload_phase", "transfer");
+    form.append("upload_session_id", sessionId);
     form.append("start_offset", String(startOffset));
     form.append(
       "video_file_chunk",
       new Blob([chunk], { type: media.mime }),
       fileName,
     );
-    const res = await fetch(`${FB_GRAPH}/${encodeURIComponent(sessionId)}`, {
+    const res = await fetch(`${FB_GRAPH}/${pageId}/videos`, {
       method: "POST",
       headers: auth,
       body: form,
@@ -460,13 +472,16 @@ async function publishFacebookVideo(
   }
 
   // Finish: title + description; Meta publishes the video.
-  const finishParams = new URLSearchParams({ upload_phase: "finish" });
+  const finishParams = new URLSearchParams({
+    upload_phase: "finish",
+    upload_session_id: sessionId,
+  });
   if (post.title?.trim()) {
     finishParams.set("title", post.title.trim().slice(0, 255));
   }
   finishParams.set("description", caption);
   const finishRes = await fetch(
-    `${FB_GRAPH}/${encodeURIComponent(sessionId)}`,
+    `${FB_GRAPH}/${pageId}/videos`,
     {
       method: "POST",
       headers: {
