@@ -8729,7 +8729,7 @@ export function App() {
                             {integrationsOpen ? (
                               <span role="menu" aria-label="More integrations" className={`absolute bottom-full right-0 z-30 mb-1 block w-72 ${DD_PANEL}`}>
                                 <span className="block px-2.5 pb-1 pt-2 text-xs leading-relaxed text-zinc-500">Manual import only — PostBoard doesn&apos;t connect to these services. Download the file there, then drop it into the composer; PostBoard keeps its own copy.</span>
-                                {["Canva", "Dropbox", "Google Drive", "Google Photos", "OneDrive", "Unsplash", "Import from URL"].map((name) => (
+                                {["Canva", "Dropbox", "Google Drive", "Google Photos", "OneDrive", "Unsplash"].map((name) => (
                                   <button
                                     key={name}
                                     type="button"
@@ -8737,11 +8737,7 @@ export function App() {
                                     className={DD_ITEM}
                                     onClick={() => {
                                       setIntegrationsOpen(false);
-                                      setMediaNote(
-                                        name === "Import from URL"
-                                          ? "Paste the media link in the field below the editor."
-                                          : `${name}: pick the file there, download it, then drop it here — PostBoard keeps its own copy so the post never breaks.`,
-                                      );
+                                      setMediaNote(`${name}: pick the file there, download it, then drop it here — PostBoard keeps its own copy so the post never breaks.`);
                                     }}
                                   >
                                     <DDCheck active={false} />
@@ -8836,22 +8832,6 @@ export function App() {
                     ) : null}
                     {shortenLinks && linkUrl.trim() ? (
                       <p className="text-xs text-zinc-500">Link shortening is on — links are shortened when the post goes out.</p>
-                    ) : null}
-
-                    {!media ? (
-                      <label className="block">
-                        <span className="text-xs font-semibold text-zinc-400">
-                          …or paste a media / Drive link
-                        </span>
-                        <input
-                          type="url"
-                          value={mediaUrl}
-                          onChange={(e) => setMediaUrl(e.target.value)}
-                          placeholder="https://…"
-                          aria-label="Media URL"
-                          className="mt-1 w-full rounded-lg border border-[#3a3a3a] bg-[#262626] px-3 py-2 text-sm text-zinc-100 [color-scheme:dark]"
-                        />
-                      </label>
                     ) : null}
 
                     {/* Thumbnail — shown when a YouTube channel is picked
