@@ -68,7 +68,10 @@ on the project automatically — nothing to paste anywhere. The store works
 whether it is configured public or private: uploads are stored private
 and served to the browser through the `/api/media` proxy. The six library
 videos are **not** in Blob: they are static files in
-`client/public/library/`, served by Vercel with the site.
+`client/public/library/`, served by Vercel with the site. Publishing reads
+them too: a post whose media is a site path (`/library/…`) is fetched by
+the server from the site's own public origin (`VERCEL_URL`, or `SITE_URL`
+when set) and uploaded as bytes, exactly like a Blob upload.
 
 ### 4. Environment variables
 

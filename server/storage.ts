@@ -16,6 +16,7 @@
 // Vercel directly.
 import { put } from "@vercel/blob";
 import type { PostBoardEnv } from "./env.js";
+import { siteOrigin } from "./env.js";
 
 /** True when the URL points at a Vercel Blob object (public or private). */
 export function isBlobUrl(url: string): boolean {
@@ -76,4 +77,26 @@ export async function fetchBlob(
     headers.set("authorization", `Bearer ${token}`);
   }
   return fetch(url, { ...init, headers });
+}
+
+/**
+ * Fetches a post's media reference, whatever form it is stored in.
+ * Uploaded media is a full https:// Blob URL (see fetchBlob); a seeded
+ * library video is a site-relative path such as
+ * "/library/01%20-%20What%20happens%20….mp4" — the file is a static
+ * asset deployed with the site, so it is fetched over HTTPS from the
+ * site's own public origin (see siteOrigin). `new URL` keeps the
+ * already-encoded segments (%20, %27) as they are and encodes any raw
+ * spaces, so both stored forms resolve to the same file.
+ */
+export async function fetchMedia(
+  ref: string,
+  env: PostBoardEnv,
+  init?: RequestInit,
+): Promise<Response> {
+  if (ref.startsWith("/")) {
+    const url = new URL(ref, siteOrigin(env)).toString();
+    return fetch(url, init);
+  }
+  return fetchBlob(ref, env, init);
 }

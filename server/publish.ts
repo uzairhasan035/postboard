@@ -21,7 +21,7 @@ import {
   freshAccessToken,
   getConnection,
 } from "./oauth.js";
-import { fetchBlob } from "./storage.js";
+import { fetchBlob, fetchMedia } from "./storage.js";
 import {
   COLLECTIONS,
   type PostDoc,
@@ -187,11 +187,11 @@ async function publishToYouTube(
     };
   }
   const mediaRef = post.mediaBlobKey || post.mediaUrl;
-  if (!mediaRef || !mediaRef.startsWith("https://")) {
+  if (!mediaRef) {
     return {
       ok: false,
       reason:
-        "Not posted: YouTube uploads need the video file itself, and this post's media isn't a file this server can read (the seeded library videos are served as site paths). Attach the video file to the post, then publish again.",
+        "Not posted: YouTube uploads need the video file itself — attach the video file to the post, then publish again.",
     };
   }
   let token: string;
@@ -208,8 +208,9 @@ async function publishToYouTube(
   let bytes: Uint8Array;
   let mime = post.mediaMime || "video/mp4";
   try {
-    // The video is a private blob: fetch it with the store token.
-    const mediaRes = await fetchBlob(mediaRef, env, {
+    // The video is a private blob, or a seeded library file served as
+    // a site path — fetchMedia reads either form (see storage.ts).
+    const mediaRes = await fetchMedia(mediaRef, env, {
       signal: AbortSignal.timeout(120_000),
     });
     if (!mediaRes.ok) throw new Error(`HTTP ${mediaRes.status}`);
@@ -307,9 +308,11 @@ function facebookErrorReason(json: unknown): string {
 
 /**
  * Downloads the post's attached media for a direct upload to a
- * platform. The media lives in a private Blob store, so it is fetched
- * here with the store token (see fetchBlob) and sent as bytes — the
- * platform is never asked to fetch a URL it can't reach.
+ * platform. Uploaded media lives in a private Blob store, so it is
+ * fetched here with the store token; a seeded library video is a
+ * site-relative path, fetched from the site's own public origin
+ * (see fetchMedia) — either way the bytes are sent to the platform,
+ * which is never asked to fetch a URL it can't reach.
  */
 async function downloadPostMedia(
   post: PostDoc,
@@ -319,15 +322,15 @@ async function downloadPostMedia(
   | { ok: false; reason: string }
 > {
   const mediaRef = post.mediaBlobKey || post.mediaUrl;
-  if (!mediaRef || !mediaRef.startsWith("https://")) {
+  if (!mediaRef) {
     return {
       ok: false,
       reason:
-        "Not posted: this post's media isn't a file this server can read (the seeded library videos are served as site paths). Attach the media file to the post, then publish again.",
+        "Not posted: this post has no media attached. Attach the media file to the post, then publish again.",
     };
   }
   try {
-    const mediaRes = await fetchBlob(mediaRef, env, {
+    const mediaRes = await fetchMedia(mediaRef, env, {
       signal: AbortSignal.timeout(120_000),
     });
     if (!mediaRes.ok) throw new Error(`HTTP ${mediaRes.status}`);

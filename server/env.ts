@@ -34,6 +34,12 @@ export interface PostBoardEnv {
   CRON_SECRET?: string;
   OPENAI_API_KEY?: string;
   OPENAI_MODEL?: string;
+  /** Vercel sets this automatically in every serverless function: the
+   * deployment's own host (e.g. postboard-delta-….vercel.app). It is
+   * how the publish path reaches the site's own static files. */
+  VERCEL_URL?: string;
+  /** Optional explicit override for the site's public origin. */
+  SITE_URL?: string;
 }
 
 /** Builds the env object from the function's process.env. */
@@ -50,7 +56,26 @@ export function envFromProcess(): PostBoardEnv {
     CRON_SECRET: e.CRON_SECRET,
     OPENAI_API_KEY: e.OPENAI_API_KEY,
     OPENAI_MODEL: e.OPENAI_MODEL,
+    VERCEL_URL: e.VERCEL_URL,
+    SITE_URL: e.SITE_URL,
   };
+}
+
+/**
+ * The site's own public origin, used when the server needs the bytes of
+ * a static file deployed with the site (the seeded library videos in
+ * client/public/library/). A SITE_URL env var wins when set; otherwise
+ * Vercel's own VERCEL_URL (always set in a deployed function) gives
+ * the deployment host; the production address is the last resort, for
+ * local runs where neither is set. Nothing here is a secret — it is
+ * the site's public address.
+ */
+export function siteOrigin(env: PostBoardEnv): string {
+  const configured = (env.SITE_URL ?? "").trim().replace(/\/+$/, "");
+  if (configured && /^https?:\/\//.test(configured)) return configured;
+  const vercel = (env.VERCEL_URL ?? "").trim().replace(/\/+$/, "");
+  if (vercel) return `https://${vercel}`;
+  return "https://postboard-delta.vercel.app";
 }
 
 /**
