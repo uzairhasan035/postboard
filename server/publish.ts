@@ -332,8 +332,15 @@ function facebookErrorReason(json: unknown): string {
  * site-relative path, fetched from the site's own public origin
  * (see fetchMedia) — either way the bytes are sent to the platform,
  * which is never asked to fetch a URL it can't reach.
+ *
+ * The download is verified: a response whose bytes are short of
+ * its Content-Length is a stub file, and uploading a stub is what
+ * left Facebook with a 610 KB fragment of a 16 MB Reel — the
+ * transfer then "succeeded" and the transcode failed with no
+ * reason. A short download fails honestly here, with both counts,
+ * instead of being uploaded. Exported for the smoke test.
  */
-async function downloadPostMedia(
+export async function downloadPostMedia(
   post: PostDoc,
   env: PostBoardEnv,
 ): Promise<
@@ -354,9 +361,31 @@ async function downloadPostMedia(
     });
     if (!mediaRes.ok) throw new Error(`HTTP ${mediaRes.status}`);
     const ct = mediaRes.headers.get("content-type") ?? "";
+    const bytes = new Uint8Array(await mediaRes.arrayBuffer());
+    const contentLength = mediaRes.headers.get("content-length");
+    const expected =
+      contentLength !== null ? Number(contentLength) : Number.NaN;
+    // Log the download size for seeded site-path videos: the live
+    // logging that pins down whether the bytes are already short
+    // before the transfer (see the truncated-upload diagnosis).
+    if (mediaRef.startsWith("/")) {
+      console.log(
+        `[publish] download ${mediaRef}: ${bytes.length} bytes (Content-Length ${Number.isFinite(expected) ? expected : "unknown"})`,
+      );
+    }
+    if (
+      Number.isFinite(expected) &&
+      expected >= 0 &&
+      bytes.length !== expected
+    ) {
+      return {
+        ok: false,
+        reason: `Not posted: the media file downloaded incompletely — received ${bytes.length.toLocaleString()} of ${expected.toLocaleString()} bytes. Try publishing again.`,
+      };
+    }
     return {
       ok: true,
-      bytes: new Uint8Array(await mediaRes.arrayBuffer()),
+      bytes,
       mime: post.mediaMime || ct || "application/octet-stream",
     };
   } catch {
@@ -483,52 +512,60 @@ export async function waitForFacebookVideoReady(
   return { state: "timeout", detail: lastDetail };
 }
 
-export async function checkFacebookVideoStatus(
+/** The result of fetching a Reels video's raw status body — shared
+ * by the status poll and the upload-progress check so both read the
+ * same object the same way. */
+type FacebookStatusFetch =
+  | { ok: true; body: unknown; statusId: string }
+  | { ok: false; detail: string; terminalReason?: string };
+
+/** Fetches a Reels video's status body with the deciding GET, tried
+ * as a chain of candidate reads — the first one that returns a body
+ * carrying a `status` object wins.
+ *
+ * Why a chain: the previous poll asked for
+ * `GET /v26.0/{video-id}?fields=status,published` and every call
+ * failed with HTTP 400, Facebook error 12 — "(#12) singular
+ * statuses API is deprecated for versions v2.4 and higher" — and
+ * the fallback `fields=status` alone failed the same way. That
+ * error is about the OBJECT, not the fields: error 12 in its
+ * "singular statuses" form means Meta resolved the id as a
+ * status-update (post) object, and bare-ID reads of post-like
+ * objects have been deprecated since v2.4. The id being read was
+ * finish's `post_id` — the published Reel's POST — not the
+ * start-phase `video_id`: a Post read by bare numeric id is the
+ * deprecated singular-statuses API, and a Post has no `status`
+ * field, so no read of it can ever return a transcode state.
+ * That is why the 11:31 post sat in "publishing" until the
+ * 2-hour bound failed it. The poll must always read the Video
+ * node id from the start phase (see publishFacebookVideo); the
+ * finish `post_id` is only a link target, never a polled id.
+ * The `status` field itself is NOT the problem: Meta's Reels
+ * Publishing guide documents `GET /v26.0/{video-id}?fields=status`
+ * as the status check, and the v26.0 changelog lists no removal
+ * of it — so the deciding GET asks for `fields=status` only
+ * (the `published` field is dropped: Meta's Video reference does
+ * not list it, and it adds nothing the status object doesn't
+ * already say).
+ *
+ * Candidates, in order:
+ *  1. bare video id on v26.0 — Meta's documented Reels status call;
+ *  2. bare video id on v21.0 — the old flow's proven combination
+ *     (v21.0 stays supported until 21 January 2027).
+ * The composite `{page-id}_{video-id}` form is deliberately NOT
+ * tried: it resolves to the Reel's Post, which has no `status`
+ * field, so it could only ever answer "without a status object"
+ * (or error 100) and never return a transcode state.
+ * A 190/102 anywhere is a token problem and fails terminally at
+ * once. Any other failure moves to the next candidate. If none
+ * returns a status object, the result carries the detail naming
+ * EVERY attempt's error — a failed GET must never again read as
+ * silent "still processing". */
+async function fetchFacebookVideoStatusBody(
   videoId: string,
   token: string,
   pageId?: string,
-): Promise<FacebookVideoStatus> {
-  // The deciding GET, tried as a chain of candidate reads — the
-  // first one that returns a body carrying a `status` object wins.
-  //
-  // Why a chain: the previous poll asked for
-  // `GET /v26.0/{video-id}?fields=status,published` and every call
-  // failed with HTTP 400, Facebook error 12 — "(#12) singular
-  // statuses API is deprecated for versions v2.4 and higher" — and
-  // the fallback `fields=status` alone failed the same way. That
-  // error is about the OBJECT, not the fields: error 12 in its
-  // "singular statuses" form means Meta resolved the id as a
-  // status-update (post) object, and bare-ID reads of post-like
-  // objects have been deprecated since v2.4. The id being read was
-  // finish's `post_id` — the published Reel's POST — not the
-  // start-phase `video_id`: a Post read by bare numeric id is the
-  // deprecated singular-statuses API, and a Post has no `status`
-  // field, so no read of it can ever return a transcode state.
-  // That is why the 11:31 post sat in "publishing" until the
-  // 2-hour bound failed it. The poll must always read the Video
-  // node id from the start phase (see publishFacebookVideo); the
-  // finish `post_id` is only a link target, never a polled id.
-  // The `status` field itself is NOT the problem: Meta's Reels
-  // Publishing guide documents `GET /v26.0/{video-id}?fields=status`
-  // as the status check, and the v26.0 changelog lists no removal
-  // of it — so the deciding GET asks for `fields=status` only
-  // (the `published` field is dropped: Meta's Video reference does
-  // not list it, and it adds nothing the status object doesn't
-  // already say).
-  //
-  // Candidates, in order:
-  //  1. bare video id on v26.0 — Meta's documented Reels status call;
-  //  2. bare video id on v21.0 — the old flow's proven combination
-  //     (v21.0 stays supported until 21 January 2027).
-  // The composite `{page-id}_{video-id}` form is deliberately NOT
-  // tried: it resolves to the Reel's Post, which has no `status`
-  // field, so it could only ever answer "without a status object"
-  // (or error 100) and never return a transcode state.
-  // A 190/102 anywhere is a token problem and fails terminally at
-  // once. Any other failure moves to the next candidate. If none
-  // returns a status object, the result is `unknown` with the detail
-  // naming EVERY attempt's error — a failed GET must never again
-  // read as silent "still processing".
+): Promise<FacebookStatusFetch> {
   const candidates: { label: string; url: string; id: string }[] = [];
   candidates.push({
     label: `video id ${videoId} on v26.0`,
@@ -541,11 +578,6 @@ export async function checkFacebookVideoStatus(
     id: videoId,
   });
   const failures: string[] = [];
-  let json: unknown;
-  // The id form that produced the accepted status body — the
-  // copyright enrichment below reads the same object, so it uses
-  // this id instead of guessing.
-  let statusId = videoId;
   for (const candidate of candidates) {
     let res: Response;
     try {
@@ -563,7 +595,11 @@ export async function checkFacebookVideoStatus(
     if (!res.ok) {
       const code = (body as { error?: { code?: unknown } })?.error?.code;
       if (code === 190 || code === 102) {
-        return { state: "error", reason: facebookErrorReason(body) };
+        return {
+          ok: false,
+          detail: statusGetDetail(res.status, body),
+          terminalReason: facebookErrorReason(body),
+        };
       }
       failures.push(
         `${candidate.label}: ${statusGetDetail(res.status, body)}`,
@@ -581,16 +617,78 @@ export async function checkFacebookVideoStatus(
       failures.push(`${candidate.label}: answered without a status object`);
       continue;
     }
-    json = body;
-    statusId = candidate.id;
-    break;
+    return { ok: true, body, statusId: candidate.id };
   }
-  if (json === undefined) {
+  return {
+    ok: false,
+    detail: `The status check failed — ${failures.join("; ")}.`,
+  };
+}
+
+/** What the upload-progress check returns: how many bytes Meta
+ * actually has for the video, and the video's own status. Exported
+ * for the smoke test. */
+export type FacebookUploadProgress =
+  | { ok: true; bytesTransferred: number; videoStatus: string }
+  | { ok: false; detail: string };
+
+/** Reads how many bytes Meta has for a Reel upload, from the status
+ * object's uploading_phase.bytes_transferred — the only trustworthy
+ * byte count: Meta's rupload POST answers {"success": true} with no
+ * offsets, so the upload response itself can never say how much
+ * landed. A video already in "error" fails here with the raw
+ * status, so the transfer loop never keeps feeding a dead upload.
+ * Exported for the smoke test. */
+export async function checkFacebookUploadProgress(
+  videoId: string,
+  token: string,
+  pageId?: string,
+): Promise<FacebookUploadProgress> {
+  const fetched = await fetchFacebookVideoStatusBody(videoId, token, pageId);
+  if (!fetched.ok) {
+    return { ok: false, detail: fetched.terminalReason ?? fetched.detail };
+  }
+  const status = (fetched.body as { status?: unknown })?.status as
+    | {
+        video_status?: unknown;
+        uploading_phase?: { status?: unknown; bytes_transferred?: unknown };
+      }
+    | undefined;
+  const videoStatus =
+    typeof status?.video_status === "string" ? status.video_status : "";
+  if (videoStatus === "error") {
     return {
-      state: "unknown",
-      detail: `The status check failed — ${failures.join("; ")}.`,
+      ok: false,
+      detail: `Facebook reported the video as error — ${JSON.stringify(status ?? {}).slice(0, 400)}`,
     };
   }
+  const bytes = status?.uploading_phase?.bytes_transferred;
+  if (typeof bytes !== "number") {
+    return {
+      ok: false,
+      detail: `Facebook's status answered without uploading_phase.bytes_transferred — ${JSON.stringify(status ?? {}).slice(0, 300)}`,
+    };
+  }
+  return { ok: true, bytesTransferred: bytes, videoStatus };
+}
+
+export async function checkFacebookVideoStatus(
+  videoId: string,
+  token: string,
+  pageId?: string,
+): Promise<FacebookVideoStatus> {
+  const fetched = await fetchFacebookVideoStatusBody(videoId, token, pageId);
+  if (!fetched.ok) {
+    if (fetched.terminalReason) {
+      return { state: "error", reason: fetched.terminalReason };
+    }
+    return { state: "unknown", detail: fetched.detail };
+  }
+  const json = fetched.body;
+  // The id form that produced the accepted status body — the
+  // copyright enrichment below reads the same object, so it uses
+  // this id instead of guessing.
+  const statusId = fetched.statusId;
   const status = (json as { status?: unknown })?.status as
     | {
         video_status?: unknown;
@@ -690,6 +788,85 @@ export async function checkFacebookVideoStatus(
   };
 }
 
+/** One chunk POST to Meta's rupload endpoint. Returns the numeric
+ * end_offset Meta reported, if any — rupload normally answers
+ * {"success": true} with no offsets at all, which is NOT a byte
+ * count and must never be read as one (see the transfer loop). */
+async function postReelChunk(
+  uploadUrl: string,
+  token: string,
+  chunk: Uint8Array,
+  offset: number,
+  fileSize: number,
+): Promise<
+  | { ok: true; endOffset: number | null }
+  | { ok: false; reason: string }
+> {
+  const res = await fetch(uploadUrl, {
+    method: "POST",
+    headers: {
+      authorization: `OAuth ${token}`,
+      offset: String(offset),
+      file_size: String(fileSize),
+      "content-type": "application/octet-stream",
+    },
+    body: chunk,
+    signal: AbortSignal.timeout(300_000),
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    start_offset?: unknown;
+    end_offset?: unknown;
+  };
+  if (!res.ok) {
+    return { ok: false, reason: facebookErrorReason(json) };
+  }
+  return {
+    ok: true,
+    endOffset: typeof json.end_offset === "number" ? json.end_offset : null,
+  };
+}
+
+/** Confirms, from the status, how many bytes Meta has for the
+ * upload — the transfer loop's only trustworthy byte count. A chunk
+ * that made no confirmed progress gets one short re-check (Meta
+ * can lag a moment behind the POST) and then fails honestly with
+ * the counts, instead of sailing on to finish with a stub file. */
+async function verifyUploadProgress(
+  videoId: string,
+  token: string,
+  pageId: string,
+  offset: number,
+  fileSize: number,
+): Promise<{ ok: true; bytes: number } | { ok: false; reason: string }> {
+  const progress = await checkFacebookUploadProgress(videoId, token, pageId);
+  if (!progress.ok) {
+    return {
+      ok: false,
+      reason: `Not posted: the Reel upload could not be verified — ${progress.detail} Try publishing again.`,
+    };
+  }
+  if (progress.bytesTransferred > offset) {
+    return { ok: true, bytes: progress.bytesTransferred };
+  }
+  // Meta may lag a moment behind the POST; one short re-check
+  // before calling the chunk stuck.
+  await new Promise((r) => setTimeout(r, 5_000));
+  const retry = await checkFacebookUploadProgress(videoId, token, pageId);
+  if (!retry.ok) {
+    return {
+      ok: false,
+      reason: `Not posted: the Reel upload could not be verified — ${retry.detail} Try publishing again.`,
+    };
+  }
+  if (retry.bytesTransferred <= offset) {
+    return {
+      ok: false,
+      reason: `Not posted: Facebook's Reel upload made no progress — Meta has ${retry.bytesTransferred.toLocaleString()} of ${fileSize.toLocaleString()} bytes. Try publishing again.`,
+    };
+  }
+  return { ok: true, bytes: retry.bytesTransferred };
+}
+
 /**
  * Publishes a video to the Page as a Reel, with Meta's Reels flow on
  * the /{page-id}/video_reels edge (graph v26.0).
@@ -713,9 +890,11 @@ export async function checkFacebookVideoStatus(
  * to send the bytes to), transfer (the raw bytes go to that
  * upload_url on rupload.facebook.com, with the token in an
  * `Authorization: OAuth` header — NOT Bearer — plus `offset` and
- * `file_size` headers; the file goes up whole in one request, and
- * only if Meta answers with an end_offset short of the file size do
- * the remaining bytes follow), finish (POST /{page-id}/video_reels
+ * `file_size` headers; the file goes up in 1 MiB chunks, each
+ * verified against the status's uploading_phase.bytes_transferred
+ * and resuming from the last confirmed offset, and completeness
+ * is verified from the status before finish), finish (POST
+ * /{page-id}/video_reels
  * with upload_phase=finish, the video id, video_state=PUBLISHED,
  * title and description — this is the publish step). The Page token
  * is used throughout, exactly as the photo path already does. Any
@@ -774,42 +953,95 @@ export async function publishFacebookVideo(
   // Transfer: the raw bytes go to the upload_url on
   // rupload.facebook.com. The token goes in an `Authorization: OAuth`
   // header — the rupload host does not take Bearer — with the byte
-  // offset and the total file size as headers. The file goes up
-  // whole in one request; if Meta answers with an end_offset short
-  // of the file size, the remaining bytes follow from that offset.
+  // offset and the total file size as headers. The file goes up in
+  // 1 MiB chunks (Meta's resumable guidance: chunk sizes up to 1 MB
+  // for stability), and after each chunk the loop verifies against
+  // the status's uploading_phase.bytes_transferred and resumes from
+  // the last confirmed offset. rupload answers {"success": true}
+  // with no offsets on a successful POST, so a 2xx must NEVER be
+  // read as "the chunk landed whole" — the old code did exactly
+  // that, which is how a 610 KB stub of a 16 MB file sailed
+  // through to finish. A numeric end_offset that advances is a
+  // confirmed offset and is used; anything else is verified via
+  // the status.
+  const CHUNK_SIZE = 1_048_576;
   let offset = 0;
   while (offset < fileSize) {
-    const chunk = media.bytes.slice(offset, fileSize);
-    const res = await fetch(uploadUrl, {
-      method: "POST",
-      headers: {
-        authorization: `OAuth ${token}`,
-        offset: String(offset),
-        file_size: String(fileSize),
-        "content-type": "application/octet-stream",
-      },
-      body: chunk,
-      signal: AbortSignal.timeout(300_000),
-    });
-    const json = (await res.json().catch(() => ({}))) as {
-      start_offset?: unknown;
-      end_offset?: unknown;
+    const chunkEnd = Math.min(offset + CHUNK_SIZE, fileSize);
+    const posted = await postReelChunk(
+      uploadUrl,
+      token,
+      media.bytes.slice(offset, chunkEnd),
+      offset,
+      fileSize,
+    );
+    if (!posted.ok) {
+      return { ok: false, reason: posted.reason };
+    }
+    if (posted.endOffset !== null && posted.endOffset > offset) {
+      offset = Math.min(posted.endOffset, fileSize);
+      continue;
+    }
+    const confirmed = await verifyUploadProgress(
+      startVideoId,
+      token,
+      pageId,
+      offset,
+      fileSize,
+    );
+    if (!confirmed.ok) {
+      return { ok: false, reason: confirmed.reason };
+    }
+    offset = Math.min(confirmed.bytes, fileSize);
+  }
+
+  // Verify completeness from the status before finish: the loop
+  // above only advances on confirmed bytes, but confirm once more
+  // here — if Meta is short (for example the loop ended on a
+  // reported end_offset the status disagrees with), resume from
+  // bytes_transferred in 1 MiB chunks until the counts match.
+  // Never call finish on an incomplete upload.
+  const finalCheck = await checkFacebookUploadProgress(
+    startVideoId,
+    token,
+    pageId,
+  );
+  if (!finalCheck.ok) {
+    return {
+      ok: false,
+      reason: `Not posted: the Reel upload could not be verified before publishing — ${finalCheck.detail} Try publishing again.`,
     };
-    if (!res.ok) {
-      return { ok: false, reason: facebookErrorReason(json) };
+  }
+  let transferred = finalCheck.bytesTransferred;
+  for (let round = 0; round < 8 && transferred < fileSize; round++) {
+    const chunkEnd = Math.min(transferred + CHUNK_SIZE, fileSize);
+    const posted = await postReelChunk(
+      uploadUrl,
+      token,
+      media.bytes.slice(transferred, chunkEnd),
+      transferred,
+      fileSize,
+    );
+    if (!posted.ok) {
+      return { ok: false, reason: posted.reason };
     }
-    // Meta answers with the byte window it has / wants next. When
-    // it reports no offsets, a 2xx means the chunk landed whole.
-    const nextEnd =
-      typeof json.end_offset === "number" ? json.end_offset : fileSize;
-    if (nextEnd <= offset) {
-      return {
-        ok: false,
-        reason:
-          "Not posted: Facebook's Reel upload made no progress on a chunk. Try publishing again.",
-      };
+    const confirmed = await verifyUploadProgress(
+      startVideoId,
+      token,
+      pageId,
+      transferred,
+      fileSize,
+    );
+    if (!confirmed.ok) {
+      return { ok: false, reason: confirmed.reason };
     }
-    offset = nextEnd;
+    transferred = Math.min(confirmed.bytes, fileSize);
+  }
+  if (transferred < fileSize) {
+    return {
+      ok: false,
+      reason: `Not posted: Facebook received only ${transferred.toLocaleString()} of ${fileSize.toLocaleString()} bytes for this video. Try publishing again.`,
+    };
   }
 
   // Meta's documented Reels order is Start → Upload → check the
