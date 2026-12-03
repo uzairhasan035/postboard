@@ -499,13 +499,15 @@ export async function checkFacebookVideoStatus(
   // error is about the OBJECT, not the fields: error 12 in its
   // "singular statuses" form means Meta resolved the id as a
   // status-update (post) object, and bare-ID reads of post-like
-  // objects have been deprecated since v2.4 — the documented fix is
-  // the composite `{owner-id}_{object-id}` form. A Reel is a Page
-  // post as well as a video, so the video_id the video_reels flow
-  // returns reads as a post-like id; the old feed-video flow's bare
-  // ids were Video nodes, which is why the same `fields=status`
-  // poll worked for them on v21.0. (A third-party changelog also
-  // records Reels reads failing with exactly this error 12.)
+  // objects have been deprecated since v2.4. The id being read was
+  // finish's `post_id` — the published Reel's POST — not the
+  // start-phase `video_id`: a Post read by bare numeric id is the
+  // deprecated singular-statuses API, and a Post has no `status`
+  // field, so no read of it can ever return a transcode state.
+  // That is why the 11:31 post sat in "publishing" until the
+  // 2-hour bound failed it. The poll must always read the Video
+  // node id from the start phase (see publishFacebookVideo); the
+  // finish `post_id` is only a link target, never a polled id.
   // The `status` field itself is NOT the problem: Meta's Reels
   // Publishing guide documents `GET /v26.0/{video-id}?fields=status`
   // as the status check, and the v26.0 changelog lists no removal
@@ -515,24 +517,19 @@ export async function checkFacebookVideoStatus(
   // already say).
   //
   // Candidates, in order:
-  //  1. composite id on v26.0 — the canonical error-12 fix;
-  //  2. bare video id on v26.0 — Meta's documented Reels status call;
-  //  3. bare video id on v21.0 — the old flow's proven combination
+  //  1. bare video id on v26.0 — Meta's documented Reels status call;
+  //  2. bare video id on v21.0 — the old flow's proven combination
   //     (v21.0 stays supported until 21 January 2027).
+  // The composite `{page-id}_{video-id}` form is deliberately NOT
+  // tried: it resolves to the Reel's Post, which has no `status`
+  // field, so it could only ever answer "without a status object"
+  // (or error 100) and never return a transcode state.
   // A 190/102 anywhere is a token problem and fails terminally at
   // once. Any other failure moves to the next candidate. If none
   // returns a status object, the result is `unknown` with the detail
   // naming EVERY attempt's error — a failed GET must never again
   // read as silent "still processing".
   const candidates: { label: string; url: string; id: string }[] = [];
-  if (pageId) {
-    const compositeId = `${pageId}_${videoId}`;
-    candidates.push({
-      label: `composite id ${compositeId} on v26.0`,
-      url: `${FB_GRAPH}/${encodeURIComponent(compositeId)}?fields=status`,
-      id: compositeId,
-    });
-  }
   candidates.push({
     label: `video id ${videoId} on v26.0`,
     url: `${FB_GRAPH}/${encodeURIComponent(videoId)}?fields=status`,
@@ -574,9 +571,9 @@ export async function checkFacebookVideoStatus(
       continue;
     }
     // Only a body carrying the status object counts as a status
-    // read. A composite id can resolve to the Reel's Post instead
-    // of its Video — a Post has `is_published` but no `status`
-    // field, and no transcode state, so accepting it would turn
+    // read. A body without one (e.g. a Post node, which has
+    // `is_published` but no `status` field and no transcode state)
+    // is not a usable status read: accepting it would turn
     // "published post, video still processing" into a fake ready.
     // That answer is not usable: try the next form.
     const statusObj = (body as { status?: unknown })?.status;
@@ -869,10 +866,20 @@ export async function publishFacebookVideo(
   if (!finishRes.ok || finishJson.success === false) {
     return { ok: false, reason: facebookErrorReason(finishJson) };
   }
-  // Finish reports success only — the video id lives in the start
-  // response. Prefer an id finish itself carries, if it ever does,
-  // then the start-phase id. If neither phase gave one, fail honestly
-  // rather than inventing an id; the video may still be on the Page.
+  // Finish's `post_id` is the published Reel's POST id — a Post
+  // node. It is only a link target. The status poll must always
+  // read the start-phase `video_id`, a Video node: reading a Post
+  // id by bare id is the deprecated singular-statuses API (error
+  // 12), and a Post has no `status` field, so polling it can never
+  // return a transcode state. That is why the 11:31 post sat in
+  // "publishing" until the 2-hour bound: every re-check polled a
+  // Post. Keep the two ids separate — `statusVideoId` for every
+  // poll and for the stored `facebookVideoId`, `publishedId` only
+  // for the link URL. If finish carries no id at all, fall back to
+  // the start-phase id for the link too; if neither phase gave one,
+  // fail honestly rather than inventing an id — the video may still
+  // be on the Page.
+  const statusVideoId = startVideoId;
   const publishedId =
     typeof finishJson.post_id === "string"
       ? finishJson.post_id
@@ -897,15 +904,17 @@ export async function publishFacebookVideo(
   // Finish only means the bytes arrived — Facebook still has to
   // transcode the video, and a file it can't process never appears
   // on the Page even though the upload "succeeded". So poll the
-  // video's status: ready means it really published; error means
-  // Facebook rejected it, and the real cause belongs on the target.
-  // If it is still processing when the window ends, do NOT call it
-  // published — return "processing" and the target keeps the video
-  // id for the 15-minute trigger to re-check instead of uploading
-  // again. The last thing the status check said travels on the
-  // outcome, so the target can show it while it waits.
+  // video's status — always the start-phase video id (see above),
+  // never the finish post id: ready means it really published;
+  // error means Facebook rejected it, and the real cause belongs
+  // on the target. If it is still processing when the window ends,
+  // do NOT call it published — return "processing" and the target
+  // keeps the video id for the 15-minute trigger to re-check
+  // instead of uploading again. The last thing the status check
+  // said travels on the outcome, so the target can show it while
+  // it waits.
   const postFinish = await waitForFacebookVideoReady(
-    publishedId,
+    statusVideoId,
     token,
     6,
     12_000,
@@ -919,7 +928,7 @@ export async function publishFacebookVideo(
   }
   return {
     ok: "processing",
-    videoId: publishedId,
+    videoId: statusVideoId,
     url: `https://www.facebook.com/${publishedId}`,
     detail: postFinish.detail,
   };
